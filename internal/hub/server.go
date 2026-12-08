@@ -195,12 +195,22 @@ func (s *Server) Handler() http.Handler {
 	})
 
 	files := http.FileServer(http.FS(s.static))
+	assets := newAssetVersions(s.static)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/sw.js":
-			w.Header().Set("Cache-Control", "no-cache")
+		if r.URL.Path == "/sw.js" {
 			w.Header().Set("Service-Worker-Allowed", "/")
-		case "/", "/index.html", "/manifest.webmanifest", "/app.js", "/style.css":
+		}
+		switch {
+		case r.URL.Path == "/" || r.URL.Path == "/index.html":
+			// The page names each asset with a hash of its content, so a new
+			// release changes the URLs and no cache can serve old files.
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Write(assets.index)
+			return
+		case assets.current(r.URL.Path, r.URL.Query().Get("v")):
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		default:
 			w.Header().Set("Cache-Control", "no-cache")
 		}
 		files.ServeHTTP(w, r)

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -698,5 +700,55 @@ func TestMCP(t *testing.T) {
 	h.must(200, "POST", "/api/senders/"+id+"/revoke", alice, nil)
 	if st, _ := h.mcp(key, `{"jsonrpc":"2.0","id":10,"method":"ping"}`, nil); st != 401 {
 		t.Fatalf("revoked: %d", st)
+	}
+}
+
+func TestVersionedAssets(t *testing.T) {
+	static := fstest.MapFS{
+		"index.html": {Data: []byte(`<link href="/style.css"><script src="/app.js"></script><meta content="/sw.js">`)},
+		"app.js":     {Data: []byte("console.log(1)")},
+		"style.css":  {Data: []byte("body{}")},
+		"sw.js":      {Data: []byte("// sw")},
+	}
+	h := newHarness(t, nil)
+	srv, err := New(h.srv.cfg, static, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	get := func(path string) (*http.Response, string) {
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b := new(bytes.Buffer)
+		b.ReadFrom(resp.Body)
+		return resp, b.String()
+	}
+	resp, page := get("/")
+	if resp.Header.Get("Cache-Control") != "no-cache" {
+		t.Fatalf("page cache-control: %q", resp.Header.Get("Cache-Control"))
+	}
+	sum := sha256.Sum256([]byte("console.log(1)"))
+	appURL := "/app.js?v=" + hex.EncodeToString(sum[:])[:12]
+	for _, want := range []string{`"` + appURL + `"`, `"/style.css?v=`, `"/sw.js?v=`} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("page lacks %s: %s", want, page)
+		}
+	}
+	// The current version is cacheable forever; anything else must revalidate.
+	if r, body := get(appURL); !strings.Contains(r.Header.Get("Cache-Control"), "immutable") || body != "console.log(1)" {
+		t.Fatalf("versioned asset: %q %q", r.Header.Get("Cache-Control"), body)
+	}
+	if r, _ := get("/app.js?v=old"); r.Header.Get("Cache-Control") != "no-cache" {
+		t.Fatalf("stale version cache-control: %q", r.Header.Get("Cache-Control"))
+	}
+	if r, _ := get("/app.js"); r.Header.Get("Cache-Control") != "no-cache" {
+		t.Fatalf("unversioned cache-control: %q", r.Header.Get("Cache-Control"))
+	}
+	if r, _ := get("/sw.js"); r.Header.Get("Service-Worker-Allowed") != "/" {
+		t.Fatal("sw.js missing Service-Worker-Allowed")
 	}
 }

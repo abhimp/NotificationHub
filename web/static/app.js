@@ -497,6 +497,8 @@ function wire() {
   }
 }
 
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+// The server puts the current service worker URL (with a content hash) in the page.
+const swURL = (document.querySelector('meta[name="notifyhub-sw"]') || {}).content || '/sw.js';
+if ('serviceWorker' in navigator) navigator.serviceWorker.register(swURL, { scope: '/' }).catch(() => {});
 wire();
 boot();
