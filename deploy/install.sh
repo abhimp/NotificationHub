@@ -115,9 +115,13 @@ log "$LINK -> $dst"
 cat >"$UNIT" <<EOF
 [Unit]
 Description=Notify Hub
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 ExecStart=$LINK -config $CONF serve
+Restart=on-failure
+RestartSec=2s
 
 [Install]
 WantedBy=multi-user.target
