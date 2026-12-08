@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Notify Hub</title>
+  <meta name="theme-color" content="#1f6feb">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Notify Hub">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <h1>Notify Hub</h1>
+    <span id="status" class="muted"></span>
+  </header>
+
+  <main id="pairing" class="view" hidden>
+    <section class="card">
+      <h2>Pair this device</h2>
+      <p id="pair-msg" class="muted">Contacting the hub…</p>
+      <div id="pair-code" class="code" hidden></div>
+      <p id="pair-help" class="muted" hidden>
+        Approve this code from a paired device under <b>Device → Pairing requests</b>,
+        or on the server run <code>notifyhub approve CODE</code>.
+      </p>
+      <details id="pair-admin" hidden>
+        <summary>Approve with the admin key</summary>
+        <form id="pair-admin-form" class="row">
+          <input id="pair-admin-key" type="password" autocomplete="off" placeholder="Admin key" required>
+          <button type="submit">Approve</button>
+        </form>
+        <p class="muted small">The key is used once and isn't stored. This device gets its own token.</p>
+      </details>
+      <button id="pair-retry" hidden>Try again</button>
+    </section>
+  </main>
+
+  <main id="blocked" class="view" hidden>
+    <section class="card stack">
+      <h2>This device isn't allowed</h2>
+      <p id="blocked-msg" class="muted"></p>
+      <p class="muted">Its client certificate isn't recognised: it may have been revoked or replaced.
+        Ask for a new one from a device that works, or on the server run
+        <code>sudo notifyhub cert issue NAME</code>.</p>
+    </section>
+  </main>
+
+  <main id="app" class="view" hidden>
+    <nav class="tabs">
+      <button data-tab="inbox" class="active">Inbox</button>
+      <button data-tab="senders">Senders</button>
+      <button data-tab="device">Device</button>
+    </nav>
+
+    <section id="tab-inbox" class="tab">
+      <div class="row between">
+        <h2>Inbox</h2>
+        <div class="row">
+          <button id="inbox-refresh" class="ghost">Refresh</button>
+          <button id="inbox-clear" class="ghost danger">Clear</button>
+        </div>
+      </div>
+      <ul id="inbox-list" class="list"></ul>
+    </section>
+
+    <section id="tab-senders" class="tab" hidden>
+      <h2>Add sender</h2>
+      <form id="sender-form" class="card stack">
+        <label>Name <input id="sender-name" required maxlength="60" placeholder="CI builds"></label>
+        <label>URL <input id="sender-url" type="url" required placeholder="https://ci.example.com"></label>
+        <button type="submit">Create one-time token</button>
+      </form>
+      <div id="sender-result" class="card stack" hidden></div>
+      <h2>Senders</h2>
+      <ul id="sender-list" class="list"></ul>
+      <h3 id="pending-title" hidden>Unused registration tokens</h3>
+      <ul id="pending-list" class="list"></ul>
+    </section>
+
+    <section id="tab-device" class="tab" hidden>
+      <div class="card stack">
+        <h2 id="device-name">This device</h2>
+        <p id="ios-hint" class="warn" hidden>
+          On iPhone and iPad, notifications work only from the Home Screen app.
+          Tap Share → <b>Add to Home Screen</b>, then open Notify Hub from there.
+        </p>
+        <p id="push-state" class="muted"></p>
+        <div class="row">
+          <button id="push-enable">Enable notifications</button>
+          <button id="push-test" class="ghost">Send test</button>
+        </div>
+      </div>
+
+      <p id="noauth-note" class="warn" hidden></p>
+
+      <div id="cert-admin" hidden>
+        <h2>Add a device</h2>
+        <form id="cert-form" class="row">
+          <input id="cert-name" placeholder="Device name, e.g. Work laptop" maxlength="60" required>
+          <button type="submit">Issue certificate</button>
+        </form>
+        <div id="cert-result" class="card stack" hidden></div>
+      </div>
+
+      <div id="cf-admin" hidden>
+        <h2>Add a device</h2>
+        <form id="cf-form" class="card stack">
+          <p class="muted small">
+            Create a client certificate in the Cloudflare dashboard (SSL/TLS → Client Certificates),
+            install it on the new device, then paste the <b>certificate</b> (not the private key) here.
+          </p>
+          <label>Device name <input id="cf-name" maxlength="60" required placeholder="Work laptop"></label>
+          <label>Certificate (PEM)
+            <textarea id="cf-cert" rows="6" required spellcheck="false" autocomplete="off"
+              placeholder="-----BEGIN CERTIFICATE-----&#10;…&#10;-----END CERTIFICATE-----"></textarea>
+          </label>
+          <button type="submit">Add device</button>
+        </form>
+      </div>
+
+      <div id="pairing-admin">
+        <h2>Pairing requests</h2>
+        <form id="approve-form" class="row">
+          <input id="approve-code" placeholder="Code, e.g. K7M2QX" maxlength="7" autocapitalize="characters" required>
+          <button type="submit">Approve</button>
+        </form>
+        <ul id="pair-list" class="list"></ul>
+      </div>
+
+      <h2>Devices</h2>
+      <ul id="device-list" class="list"></ul>
+
+      <div class="row between footer">
+        <span id="version" class="muted small"></span>
+        <button id="signout" class="ghost danger">Forget this device</button>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+</body>
+</html>

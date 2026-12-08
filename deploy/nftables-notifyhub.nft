@@ -1,0 +1,35 @@
+#!/usr/sbin/nft -f
+# Per-IP limit on new TCP connections to 80/443, enforced in the kernel
+# before TLS or nginx does any work. It's a separate table, so it sits
+# alongside an existing firewall.
+#
+# Check:  nft -c -f deploy/nftables-notifyhub.nft
+# Load:   nft -f deploy/nftables-notifyhub.nft
+# Keep across reboots: include it from /etc/nftables.conf.
+# Watch:  nft list table inet notifyhub_ratelimit
+
+table inet notifyhub_ratelimit
+delete table inet notifyhub_ratelimit
+
+table inet notifyhub_ratelimit {
+	set conn_v4 {
+		type ipv4_addr
+		size 65535
+		flags dynamic,timeout
+		timeout 1m
+	}
+	set conn_v6 {
+		type ipv6_addr
+		size 65535
+		flags dynamic,timeout
+		timeout 1m
+	}
+
+	chain input {
+		type filter hook input priority filter - 10; policy accept;
+
+		# More than 20 new connections/second (burst 40) from one address: drop.
+		tcp dport { 80, 443 } ct state new add @conn_v4 { ip saddr limit rate over 20/second burst 40 packets } counter drop
+		tcp dport { 80, 443 } ct state new add @conn_v6 { ip6 saddr limit rate over 20/second burst 40 packets } counter drop
+	}
+}

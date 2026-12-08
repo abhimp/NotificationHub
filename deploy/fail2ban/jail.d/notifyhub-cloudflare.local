@@ -1,0 +1,21 @@
+# Behind the Cloudflare proxy, banning at the local firewall does nothing:
+# every connection comes from Cloudflare. This jail bans through Cloudflare's
+# API instead (an IP Access Rule on your zone), using fail2ban's
+# cloudflare-token action.
+#
+# Use this INSTEAD of notifyhub.local. Copy filter.d/notifyhub.conf too.
+# Create an API token limited to your zone with "Zone > Firewall Services > Edit",
+# then fill in below. This file holds the token: chmod 640, root-owned.
+[notifyhub]
+enabled  = true
+filter   = notifyhub
+logpath  = /var/log/nginx/notifyhub.access.log
+backend  = auto
+maxretry = 20
+findtime = 10m
+bantime  = 1h
+bantime.increment = true
+bantime.maxtime   = 1w
+action   = cloudflare-token[cfzone="YOUR_ZONE_ID", cftoken="YOUR_API_TOKEN"]
+# Never ban your own senders / networks:
+# ignoreip = 127.0.0.1/8 ::1 203.0.113.10

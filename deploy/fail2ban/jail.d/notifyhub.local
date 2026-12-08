@@ -1,0 +1,17 @@
+# Ban IPs that keep getting rejected by Notify Hub.
+# Copy filter.d/notifyhub.conf and this file into /etc/fail2ban/, then:
+#   fail2ban-client reload && fail2ban-client status notifyhub
+[notifyhub]
+enabled  = true
+port     = http,https
+filter   = notifyhub
+logpath  = /var/log/nginx/notifyhub.access.log
+backend  = auto
+maxretry = 20
+findtime = 10m
+bantime  = 1h
+# Repeat offenders get longer bans.
+bantime.increment = true
+bantime.maxtime   = 1w
+# Never ban your own senders / networks:
+# ignoreip = 127.0.0.1/8 ::1 203.0.113.10
