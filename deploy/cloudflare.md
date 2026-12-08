@@ -238,6 +238,23 @@ Do this before step 7 loads the firewall, so you can still test directly.
 | `nginx -t`: unknown directive `set_real_ip_from` | nginx built without the realip module; use a distro or nginx.org package |
 | `nginx -t`: `"http2" directive is unknown` | An old config with `http2 on;` on nginx < 1.25.1; use `listen 443 ssl http2;` as in the shipped file |
 
+### 8b. Using Apache instead of nginx
+
+Use `deploy/apache-notifyhub-cloudflare.conf` in place of the nginx file:
+
+```bash
+sudo a2enmod ssl proxy proxy_http headers remoteip
+sudo /opt/notifyhub/scripts/cloudflare-sync.sh --no-firewall   # writes apache-remoteip.conf + origin-pull CA
+# merge apache-notifyhub-cloudflare.conf into your <VirtualHost *:443>, set ServerName
+sudo apache2ctl configtest && sudo systemctl reload apache2
+```
+
+The installer writes `/opt/notifyhub/config/apache-proxy.conf`, which the
+site includes for the `PROXY_SECRET` header. Apache has no built-in per-IP
+request limiting like nginx's `limit_req`, so the hub's own rate limits are
+the ones that apply. `cloudflare-sync.sh` reloads Apache (`apache2` or
+`httpd`) when the Cloudflare lists change.
+
 ### 9. Server: fail2ban
 
 Banning at the local firewall does nothing behind Cloudflare, because every
