@@ -53,7 +53,6 @@ type Sender struct {
 	ID        string    `json:"id"`
 	User      string    `json:"user"`
 	Name      string    `json:"name"`
-	URL       string    `json:"url"`
 	KeyHash   string    `json:"keyHash"`
 	CreatedAt time.Time `json:"createdAt"`
 	LastUsed  time.Time `json:"lastUsed,omitempty"`
@@ -66,24 +65,30 @@ type PendingSender struct {
 	ID        string    `json:"id"`
 	User      string    `json:"user"`
 	Name      string    `json:"name"`
-	URL       string    `json:"url"`
 	TokenHash string    `json:"tokenHash"`
 	CreatedAt time.Time `json:"createdAt"`
 	ExpiresAt time.Time `json:"expiresAt"`
 }
 
+// Message is one notification. It is active until ExpiresAt, then archived
+// (ArchivedAt set) and deleted archiveKeep later.
 type Message struct {
-	ID         string    `json:"id"`
-	User       string    `json:"user"`
-	SenderID   string    `json:"senderId"`
-	SenderName string    `json:"senderName"`
-	Title      string    `json:"title,omitempty"`
-	Body       string    `json:"body"`
-	URL        string    `json:"url"`
-	CreatedAt  time.Time `json:"createdAt"`
-	Sent       int       `json:"sent"`
-	Delivered  int       `json:"delivered"`
+	ID          string    `json:"id"`
+	User        string    `json:"user"`
+	SenderID    string    `json:"senderId"`
+	SenderName  string    `json:"senderName"`
+	Title       string    `json:"title,omitempty"`
+	Body        string    `json:"body"`
+	Description string    `json:"description,omitempty"` // Markdown; shown in the app only
+	URL         string    `json:"url,omitempty"`         // optional link; shown in the app only
+	CreatedAt   time.Time `json:"createdAt"`
+	ExpiresAt   time.Time `json:"expiresAt"`
+	ArchivedAt  time.Time `json:"archivedAt,omitempty"`
+	Sent        int       `json:"sent"`
+	Delivered   int       `json:"delivered"`
 }
+
+func (m *Message) archived() bool { return !m.ArchivedAt.IsZero() }
 
 type VAPIDKeys struct {
 	Public  string `json:"public"`

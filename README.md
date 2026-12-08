@@ -29,8 +29,14 @@ runs under systemd.
   an admin setting a user's password logs out all of that user's devices.
 - **Senders** belong to a user. A user creates a one-time registration token in
   the app (Senders tab); the service exchanges it for a **bearer sender key**
-  and uses that key on `POST /api/notify`. Notifications go only to that user's
-  devices. A sender's links may only point at its own origin.
+  and uses that key on `POST /api/notify` or the MCP endpoint `/mcp`.
+  Notifications go only to that user's devices.
+- **Notifications** have a body, and optionally a title, a Markdown
+  description and a link. Only the title and body travel in the push; tapping
+  the notification opens it in the app, where the description is shown and the
+  link opens in a new tab. A notification stays in the Inbox for 3 days (or the
+  `expires_in` the sender gives), then moves to the Archive, and is deleted 30
+  days later. Users can also archive or delete it themselves.
 
 Passwords are stored as bcrypt hashes; login tokens and sender keys as SHA-256
 hashes. Rate limits: login attempts per IP and per username (10/min),
@@ -103,7 +109,7 @@ sudo /opt/notifyhub/bin/notifyhub users                      # list users
 sudo /opt/notifyhub/bin/notifyhub user add NAME [--admin]    # asks for the password
 sudo /opt/notifyhub/bin/notifyhub user passwd NAME           # logs out their devices
 sudo /opt/notifyhub/bin/notifyhub user del NAME              # deletes their senders, devices and notifications too
-sudo /opt/notifyhub/bin/notifyhub sender add USER NAME URL   # one-time sender registration token
+sudo /opt/notifyhub/bin/notifyhub sender add USER NAME       # one-time sender registration token
 sudo /opt/notifyhub/bin/notifyhub reset-admin                # rotate the local admin key
 /opt/notifyhub/bin/notifyhub version | healthcheck
 ```
@@ -121,13 +127,36 @@ curl -X POST https://notify.example.com/api/register \
 
 curl -X POST https://notify.example.com/api/notify \
   -H 'authorization: Bearer <senderKey>' -H 'content-type: application/json' \
-  -d '{"title":"Build","body":"v1.2 finished","url":"https://ci.example.com/runs/42"}'
-# → {"id":"…","sent":2,"delivered":2}
+  -d '{"title":"Build","body":"v1.2 finished","description":"**All tests passed**","url":"https://ci.example.com/runs/42","expires_in":"12h"}'
+# → {"id":"…","sent":2,"delivered":2,"expiresAt":"…"}
 ```
 
-`body` is required (truncated to 500 characters); `title` is optional (100);
-`url` is used only if it's on the sender's own origin. `scripts/notify.sh`
-wraps this: `NOTIFYHUB_URL=https://notify.example.com NOTIFYHUB_KEY=<key> scripts/notify.sh "Deploy done" "Prod"`.
+| Field | | |
+|---|---|---|
+| `body` | required | Shown in the push (up to 500 characters) |
+| `title` | optional | Shown after the sender's name (up to 100) |
+| `description` | optional | Markdown, up to 10000 characters; shown in the app only, not sent in the push |
+| `url` | optional | Absolute http(s) link; shown in the app, opens in a new tab |
+| `expires_in` | optional | Time in the Inbox before archiving: `30m`, `12h`, `3d`… (1m–90d, default 3d) |
+
+`scripts/notify.sh` wraps this: `NOTIFYHUB_URL=https://notify.example.com NOTIFYHUB_KEY=<key> scripts/notify.sh "Deploy done" "Prod"`.
+
+### As an MCP server
+
+`/mcp` speaks the Model Context Protocol (Streamable HTTP, JSON-RPC over
+POST) with one tool, `send_notification`, taking the same fields as above.
+Authenticate with the sender key as a bearer token:
+
+```bash
+# Claude Code
+claude mcp add --transport http notifyhub https://notify.example.com/mcp \
+  --header "Authorization: Bearer <senderKey>"
+```
+
+In Claude.ai / Claude Desktop custom connectors, choose sign-in method "API
+key", sent as "Authorization: Bearer". The endpoint is stateless (no sessions,
+no SSE stream) and supports protocol revisions 2025-11-25, 2025-06-18 and
+2025-03-26.
 
 ## Configuration
 
@@ -152,7 +181,8 @@ environment variables take precedence. Unknown keys are ignored.
 
 | Method | Path | Who | Notes |
 |---|---|---|---|
-| POST | `/api/notify` | sender key | `{title?, body, url?}` |
+| POST | `/api/notify` | sender key | `{body, title?, description?, url?, expires_in?}` |
+| POST | `/mcp` | sender key | MCP endpoint (tool `send_notification`) |
 | POST | `/api/register` | one-time token | `{token}` → `{senderId, name, key}` |
 | POST | `/api/login` | — | `{username, password, device?}` → `{token, user, role}` |
 | GET | `/api/health`, `/api/vapid` | — | |
@@ -162,10 +192,13 @@ environment variables take precedence. Unknown keys are ignored.
 | POST | `/api/subscribe` | user | `{subscription}` from the browser |
 | GET | `/api/sessions` | user | logged-in devices |
 | DELETE | `/api/sessions/{id}` | user | log a device out |
-| GET / POST | `/api/senders` | user | list; create a one-time token `{name, url}` |
+| GET / POST | `/api/senders` | user | list; create a one-time token `{name}` |
 | POST | `/api/senders/{id}/revoke` | user | |
 | DELETE | `/api/senders/{id}`, `/api/pending/{id}` | user | |
-| GET / DELETE | `/api/history` | user | |
+| GET / DELETE | `/api/history?state=active\|archived` | user | list or clear the Inbox or the Archive |
+| GET | `/api/messages/{id}` | user | one notification, with description and link |
+| POST | `/api/messages/{id}/archive` | user | archive now |
+| DELETE | `/api/messages/{id}` | user | delete now |
 | POST | `/api/test` | user | test push to the user's devices |
 | GET / POST | `/api/users` | admin | list; create `{username, password, role}` |
 | DELETE | `/api/users/{name}` | admin | the last admin can't be deleted |

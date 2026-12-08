@@ -1,5 +1,5 @@
 'use strict';
-/* Notify Hub service worker: shows pushes and opens their link on tap. */
+/* Notify Hub service worker: shows pushes; a tap opens the notification in the app. */
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (ev) => ev.waitUntil(self.clients.claim()));
@@ -14,7 +14,7 @@ self.addEventListener('push', (ev) => {
     timestamp: data.ts || Date.now(),
     icon: '/icon-192.png',
     badge: '/badge-72.png',
-    data: { url: data.url || '/' },
+    data: { id: data.id || '' },
   };
   ev.waitUntil((async () => {
     await self.registration.showNotification(title, options);
@@ -23,19 +23,20 @@ self.addEventListener('push', (ev) => {
   })());
 });
 
+// A tap opens the notification's page in the app (never an external link).
 self.addEventListener('notificationclick', (ev) => {
   ev.notification.close();
-  const raw = (ev.notification.data && ev.notification.data.url) || '/';
-  let target;
-  try { target = new URL(raw, self.location.origin); } catch { target = new URL('/', self.location.origin); }
-  if (target.protocol !== 'https:' && target.protocol !== 'http:') target = new URL('/', self.location.origin);
+  const id = (ev.notification.data && ev.notification.data.id) || '';
+  const target = new URL(id ? `/#n=${encodeURIComponent(id)}` : '/', self.location.origin).href;
   ev.waitUntil((async () => {
     const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    if (target.origin === self.location.origin) {
-      for (const w of wins) {
-        if ('focus' in w) { await w.focus(); return; }
+    for (const w of wins) {
+      if (new URL(w.url).origin === self.location.origin && 'focus' in w) {
+        await w.focus();
+        w.postMessage({ type: 'open', id });
+        return;
       }
     }
-    await self.clients.openWindow(target.href);
+    await self.clients.openWindow(target);
   })());
 });

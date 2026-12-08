@@ -21,11 +21,12 @@ const recordSize = 3072
 // maxPayload leaves room for the 16-byte AEAD tag and the padding delimiter.
 const maxPayload = recordSize - 100
 
+// pushPayload is what travels through the push service: no description
+// and no link (the app fetches those from the hub when opened).
 type pushPayload struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
 	Body  string `json:"body"`
-	URL   string `json:"url"`
 	TS    int64  `json:"ts"`
 }
 

@@ -102,7 +102,7 @@ func (h *harness) login(name, password string) string {
 // newSender creates and registers a sender for the logged-in token's user.
 func (h *harness) newSender(token, name, u string) string {
 	h.t.Helper()
-	r := h.must(200, "POST", "/api/senders", token, map[string]string{"name": name, "url": u})
+	r := h.must(200, "POST", "/api/senders", token, map[string]string{"name": name})
 	return h.must(200, "POST", "/api/register", "", map[string]string{"token": r["token"].(string)})["key"].(string)
 }
 
@@ -232,7 +232,7 @@ func TestIsolationAndAdminAccess(t *testing.T) {
 		t.Fatalf("admin sees %d of alice's sessions", n)
 	}
 	h.must(404, "GET", "/api/senders?user=nobody", root, nil)
-	h.must(200, "POST", "/api/senders?user=bob", root, map[string]string{"name": "Backup", "url": "https://b.example.com"})
+	h.must(200, "POST", "/api/senders?user=bob", root, map[string]string{"name": "Backup"})
 	if n := len(h.must(200, "GET", "/api/senders", bob, nil)["pending"].([]any)); n != 1 {
 		t.Fatalf("token created by admin for bob not visible to bob")
 	}
@@ -265,8 +265,8 @@ func TestSenderLifecycle(t *testing.T) {
 	h.addUser("alice", "alicepassword", RoleAdmin)
 	alice := h.login("alice", "alicepassword")
 
-	h.must(400, "POST", "/api/senders", alice, map[string]string{"name": "CI", "url": "javascript:alert(1)"})
-	r := h.must(200, "POST", "/api/senders", alice, map[string]string{"name": "CI", "url": "https://ci.example.com"})
+	h.must(400, "POST", "/api/senders", alice, map[string]string{"name": " "})
+	r := h.must(200, "POST", "/api/senders", alice, map[string]string{"name": "CI"})
 	tok := r["token"].(string)
 	reg := h.must(200, "POST", "/api/register", "", map[string]string{"token": tok})
 	key := reg["key"].(string)
@@ -277,17 +277,22 @@ func TestSenderLifecycle(t *testing.T) {
 	h.must(401, "POST", "/api/notify", "bogus", map[string]string{"body": "x"})
 	h.must(401, "GET", "/api/senders", key, nil) // a sender key isn't a login
 
-	h.must(200, "POST", "/api/notify", key, map[string]string{"title": "Build", "body": "ok", "url": "https://ci.example.com/runs/1"})
-	h.must(200, "POST", "/api/notify", key, map[string]string{"body": strings.Repeat("a", 900), "url": "https://evil.example.com/"})
+	// url is optional and taken as sent; it must be an absolute http(s) URL.
+	h.must(400, "POST", "/api/notify", key, map[string]string{"body": "x", "url": "javascript:alert(1)"})
+	h.must(400, "POST", "/api/notify", key, map[string]string{"body": "x", "url": "/relative"})
+	h.must(400, "POST", "/api/notify", key, map[string]string{"body": "x", "description": strings.Repeat("d", maxDescRunes+1)})
+	h.must(200, "POST", "/api/notify", key, map[string]string{"title": "Build", "body": "ok", "url": "https://other.example.com/runs/1",
+		"description": "## Result\n**passed**"})
+	h.must(200, "POST", "/api/notify", key, map[string]string{"body": strings.Repeat("a", 900)})
 	hist := h.must(200, "GET", "/api/history", alice, nil)["messages"].([]any)
 	newest, oldest := hist[0].(map[string]any), hist[1].(map[string]any)
-	if newest["url"] != "https://ci.example.com" {
-		t.Errorf("cross-origin url not replaced: %v", newest["url"])
+	if _, has := newest["url"]; has {
+		t.Errorf("notification without url got one: %v", newest["url"])
 	}
 	if n := len([]rune(newest["body"].(string))); n != maxBodyRunes {
 		t.Errorf("body runes %d", n)
 	}
-	if oldest["url"] != "https://ci.example.com/runs/1" {
+	if oldest["url"] != "https://other.example.com/runs/1" || oldest["description"] != "## Result\n**passed**" {
 		t.Errorf("oldest = %v", oldest)
 	}
 	// History is capped per user (HistoryMax=3).
@@ -298,7 +303,7 @@ func TestSenderLifecycle(t *testing.T) {
 		t.Errorf("history not capped: %d", n)
 	}
 	// Expired registration tokens are rejected.
-	r = h.must(200, "POST", "/api/senders", alice, map[string]string{"name": "Late", "url": "https://x.example"})
+	r = h.must(200, "POST", "/api/senders", alice, map[string]string{"name": "Late"})
 	h.clock = h.clock.Add(16 * time.Minute)
 	h.must(401, "POST", "/api/register", "", map[string]string{"token": r["token"].(string)})
 }
@@ -491,28 +496,9 @@ func TestPushGoesOnlyToTheSendersUser(t *testing.T) {
 }
 
 func TestEncodePayloadFits(t *testing.T) {
-	p := pushPayload{ID: "x", Title: strings.Repeat("標", 200), Body: strings.Repeat("😀", maxBodyRunes), URL: "https://e.com/" + strings.Repeat("a", 500)}
+	p := pushPayload{ID: "x", Title: strings.Repeat("標", 200), Body: strings.Repeat("😀", maxBodyRunes)}
 	if b := encodePayload(p); len(b) > maxPayload {
 		t.Fatalf("payload %d bytes > %d", len(b), maxPayload)
-	}
-}
-
-func TestSameOrigin(t *testing.T) {
-	base, _ := parseWebURL("https://ci.example.com/x")
-	for raw, want := range map[string]bool{
-		"https://ci.example.com/runs/1":    true,
-		"https://CI.example.com/":          true,
-		"http://ci.example.com/":           false,
-		"https://ci.example.com:8443/":     false,
-		"https://evil.com/?ci.example.com": false,
-	} {
-		u, err := parseWebURL(raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := sameOrigin(u, base); got != want {
-			t.Errorf("%s: %v, want %v", raw, got, want)
-		}
 	}
 }
 
@@ -529,5 +515,188 @@ func TestConfigDefaults(t *testing.T) {
 	os.WriteFile(f, []byte("RECEIVER_AUTH=cloudflare\nPROXY_SECRET=x\nAUTH=false\n"), 0o600)
 	if _, err := LoadConfig(f); err != nil {
 		t.Fatalf("old keys: %v", err)
+	}
+}
+
+func TestTimersArchiveAndDelete(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.HistoryMax = 100 })
+	h.addUser("alice", "alicepassword", RoleUser)
+	h.addUser("bob", "bobpassword", RoleUser)
+	alice, bob := h.login("alice", "alicepassword"), h.login("bob", "bobpassword")
+	key := h.newSender(alice, "CI", "")
+
+	for _, bad := range []string{"0m", "30s", "91d", "soon", "-1h"} {
+		h.must(400, "POST", "/api/notify", key, map[string]string{"body": "x", "expires_in": bad})
+	}
+	def := h.must(200, "POST", "/api/notify", key, map[string]string{"body": "default timer"})
+	short := h.must(200, "POST", "/api/notify", key, map[string]string{"body": "short", "expires_in": "90m"})
+	long := h.must(200, "POST", "/api/notify", key, map[string]string{"body": "long", "expires_in": "10d"})
+	parse := func(v any) time.Time { tm, _ := time.Parse(time.RFC3339Nano, v.(string)); return tm }
+	if d := parse(def["expiresAt"]).Sub(h.clock); d != defaultTTL {
+		t.Fatalf("default ttl = %v", d)
+	}
+	if d := parse(short["expiresAt"]).Sub(h.clock); d != 90*time.Minute {
+		t.Fatalf("90m ttl = %v", d)
+	}
+	count := func(tok, state string) int {
+		return len(h.must(200, "GET", "/api/history?state="+state, tok, nil)["messages"].([]any))
+	}
+	h.must(400, "GET", "/api/history?state=bogus", alice, nil)
+
+	// 2h later: the 90m one is archived.
+	h.clock = h.clock.Add(2 * time.Hour)
+	h.srv.sweep(h.clock)
+	if a, ar := count(alice, "active"), count(alice, "archived"); a != 2 || ar != 1 {
+		t.Fatalf("after 2h: active %d archived %d", a, ar)
+	}
+	// 3 days later: the default one too; the 10d one stays active.
+	h.clock = h.clock.Add(3 * 24 * time.Hour)
+	h.srv.sweep(h.clock)
+	if a, ar := count(alice, "active"), count(alice, "archived"); a != 1 || ar != 2 {
+		t.Fatalf("after 3d: active %d archived %d", a, ar)
+	}
+	// Archived ones are deleted 30 days after archiving.
+	h.clock = h.clock.Add(30 * 24 * time.Hour)
+	h.srv.sweep(h.clock)
+	if a, ar := count(alice, "active"), count(alice, "archived"); a != 0 || ar != 1 {
+		t.Fatalf("after 30 more days: active %d archived %d", a, ar)
+	}
+	h.must(404, "GET", "/api/messages/"+short["id"].(string), alice, nil)
+
+	// Manual archive and delete; other users can't touch them.
+	id := long["id"].(string)
+	m := h.must(200, "GET", "/api/messages/"+id, alice, nil)
+	if m["body"] != "long" {
+		t.Fatalf("get message = %v", m)
+	}
+	h.must(404, "GET", "/api/messages/"+id, bob, nil)
+	h.must(404, "POST", "/api/messages/"+id+"/archive", bob, nil)
+	h.must(404, "DELETE", "/api/messages/"+id, bob, nil)
+	fresh := h.must(200, "POST", "/api/notify", key, map[string]string{"body": "fresh"})["id"].(string)
+	h.must(200, "POST", "/api/messages/"+fresh+"/archive", alice, nil)
+	if count(alice, "active") != 0 {
+		t.Fatal("manually archived message still active")
+	}
+	h.must(200, "DELETE", "/api/messages/"+fresh, alice, nil)
+	h.must(404, "GET", "/api/messages/"+fresh, alice, nil)
+	// Clearing one view leaves the other.
+	h.must(200, "POST", "/api/notify", key, map[string]string{"body": "active one"})
+	h.must(200, "DELETE", "/api/history?state=archived", alice, nil)
+	if count(alice, "archived") != 0 || count(alice, "active") != 1 {
+		t.Fatal("clear archived")
+	}
+}
+
+// mcp sends one JSON-RPC message to /mcp.
+func (h *harness) mcp(key string, body string, hdr map[string]string) (int, map[string]any) {
+	h.t.Helper()
+	req, _ := http.NewRequest("POST", h.ts.URL+"/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out := map[string]any{}
+	json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func TestMCP(t *testing.T) {
+	h := newHarness(t, nil)
+	h.addUser("alice", "alicepassword", RoleUser)
+	alice := h.login("alice", "alicepassword")
+	key := h.newSender(alice, "Agent", "")
+
+	// Auth: the sender key, as a bearer token.
+	if st, _ := h.mcp("", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil); st != 401 {
+		t.Fatalf("no key: %d", st)
+	}
+	if st, _ := h.mcp(alice, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil); st != 401 {
+		t.Fatalf("a login token isn't a sender key: %d", st)
+	}
+	if st, _ := h.mcp(key, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, map[string]string{"Origin": "https://evil.example"}); st != 403 {
+		t.Fatalf("foreign origin: %d", st)
+	}
+	req, _ := http.NewRequest("GET", h.ts.URL+"/mcp", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	if resp, _ := http.DefaultClient.Do(req); resp.StatusCode != 405 {
+		t.Fatalf("GET /mcp: %d", resp.StatusCode)
+	}
+
+	// Handshake.
+	st, out := h.mcp(key, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`, nil)
+	res := out["result"].(map[string]any)
+	if st != 200 || res["protocolVersion"] != "2025-06-18" || res["capabilities"].(map[string]any)["tools"] == nil {
+		t.Fatalf("initialize: %d %v", st, out)
+	}
+	_, out = h.mcp(key, `{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"1999-01-01"}}`, nil)
+	if v := out["result"].(map[string]any)["protocolVersion"]; v != mcpVersions[0] || out["id"] != "a" {
+		t.Fatalf("unknown version answered with %v (id %v)", v, out["id"])
+	}
+	if st, _ := h.mcp(key, `{"jsonrpc":"2.0","method":"notifications/initialized"}`, nil); st != 202 {
+		t.Fatalf("notification: %d", st)
+	}
+	_, out = h.mcp(key, `{"jsonrpc":"2.0","id":2,"method":"ping"}`, nil)
+	if r, ok := out["result"].(map[string]any); !ok || len(r) != 0 {
+		t.Fatalf("ping: %v", out)
+	}
+
+	// tools/list
+	_, out = h.mcp(key, `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`, nil)
+	tools := out["result"].(map[string]any)["tools"].([]any)
+	if len(tools) != 1 || tools[0].(map[string]any)["name"] != "send_notification" {
+		t.Fatalf("tools/list: %v", out)
+	}
+
+	// tools/call
+	_, out = h.mcp(key, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"send_notification","arguments":{
+		"title":"Deploy","body":"v2 is live","description":"**Changes**\n- faster","url":"https://example.com/release","expires_in":"12h"}}}`, nil)
+	res = out["result"].(map[string]any)
+	if res["isError"] != false || res["structuredContent"].(map[string]any)["id"] == nil {
+		t.Fatalf("tools/call: %v", out)
+	}
+	msgs := h.must(200, "GET", "/api/history", alice, nil)["messages"].([]any)
+	m := msgs[0].(map[string]any)
+	if m["senderName"] != "Agent" || m["body"] != "v2 is live" || m["url"] != "https://example.com/release" || m["description"] != "**Changes**\n- faster" {
+		t.Fatalf("stored message = %v", m)
+	}
+	// Tool errors come back as isError results; protocol errors as JSON-RPC errors.
+	_, out = h.mcp(key, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"send_notification","arguments":{"title":"no body"}}}`, nil)
+	if out["result"].(map[string]any)["isError"] != true {
+		t.Fatalf("missing body: %v", out)
+	}
+	_, out = h.mcp(key, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"send_notification","arguments":{"body":"x","priority":"high"}}}`, nil)
+	if out["result"].(map[string]any)["isError"] != true {
+		t.Fatalf("unknown argument: %v", out)
+	}
+	_, out = h.mcp(key, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"delete_everything","arguments":{}}}`, nil)
+	if out["error"].(map[string]any)["code"] != float64(rpcInvalidParams) {
+		t.Fatalf("unknown tool: %v", out)
+	}
+	_, out = h.mcp(key, `{"jsonrpc":"2.0","id":8,"method":"resources/list"}`, nil)
+	if out["error"].(map[string]any)["code"] != float64(rpcMethodNotFound) {
+		t.Fatalf("unknown method: %v", out)
+	}
+	_, out = h.mcp(key, `{not json`, nil)
+	if out["error"].(map[string]any)["code"] != float64(rpcParseError) {
+		t.Fatalf("parse error: %v", out)
+	}
+	_, out = h.mcp(key, `[{"jsonrpc":"2.0","id":9,"method":"ping"}]`, nil)
+	if out["error"].(map[string]any)["code"] != float64(rpcInvalidRequest) {
+		t.Fatalf("batch: %v", out)
+	}
+	// A revoked sender loses MCP access too.
+	id := h.must(200, "GET", "/api/senders", alice, nil)["senders"].([]any)[0].(map[string]any)["id"].(string)
+	h.must(200, "POST", "/api/senders/"+id+"/revoke", alice, nil)
+	if st, _ := h.mcp(key, `{"jsonrpc":"2.0","id":10,"method":"ping"}`, nil); st != 401 {
+		t.Fatalf("revoked: %d", st)
 	}
 }

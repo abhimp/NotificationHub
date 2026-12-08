@@ -49,6 +49,74 @@ async function copy(text) {
   catch { toast('Copy failed — select the text manually'); }
 }
 
+// ---------- Markdown (safe: builds DOM nodes, never parses HTML) ----------
+const safeHref = (u) => { try { const x = new URL(u); return ['http:', 'https:', 'mailto:'].includes(x.protocol) ? x.href : null; } catch { return null; } };
+
+function mdInline(text) {
+  const out = [];
+  const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*\s][^*]*\*)|(\[[^\]]+\]\([^)\s]+\))|(https?:\/\/[^\s<>()]+)/g;
+  let last = 0; let m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    const t = m[0];
+    if (m[1]) out.push(h('code', {}, t.slice(1, -1)));
+    else if (m[2]) out.push(h('strong', {}, mdInline(t.slice(2, -2))));
+    else if (m[3]) out.push(h('em', {}, mdInline(t.slice(1, -1))));
+    else if (m[4]) {
+      const [, label, href] = t.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
+      const safe = safeHref(href);
+      out.push(safe ? h('a', { href: safe, target: '_blank', rel: 'noopener noreferrer' }, mdInline(label)) : label);
+    } else {
+      const trail = (t.match(/[.,;:!?]+$/) || [''])[0]; // "see https://x.io." -> link without the dot
+      const u = t.slice(0, t.length - trail.length);
+      const safe = safeHref(u);
+      out.push(safe ? h('a', { href: safe, target: '_blank', rel: 'noopener noreferrer' }, u) : u, trail);
+    }
+    last = m.index + t.length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+function renderMarkdown(src) {
+  const frag = document.createDocumentFragment();
+  const lines = (src || '').replace(/\r\n?/g, '\n').split('\n');
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^```/.test(line)) {
+      const code = [];
+      for (i++; i < lines.length && !/^```/.test(lines[i]); i++) code.push(lines[i]);
+      i++;
+      frag.append(h('pre', {}, h('code', {}, code.join('\n'))));
+      continue;
+    }
+    const hd = line.match(/^(#{1,3})\s+(.*)$/);
+    if (hd) { frag.append(h(`h${hd[1].length}`, {}, mdInline(hd[2]))); i++; continue; }
+    if (/^\s*[-*+]\s+/.test(line) || /^\s*\d+[.)]\s+/.test(line)) {
+      const ordered = /^\s*\d/.test(line);
+      const list = h(ordered ? 'ol' : 'ul', {});
+      while (i < lines.length && (ordered ? /^\s*\d+[.)]\s+/ : /^\s*[-*+]\s+/).test(lines[i])) {
+        list.append(h('li', {}, mdInline(lines[i].replace(/^\s*(?:[-*+]|\d+[.)])\s+/, ''))));
+        i++;
+      }
+      frag.append(list);
+      continue;
+    }
+    if (/^>\s?/.test(line)) {
+      const q = [];
+      while (i < lines.length && /^>\s?/.test(lines[i])) q.push(lines[i++].replace(/^>\s?/, ''));
+      frag.append(h('blockquote', {}, mdInline(q.join(' '))));
+      continue;
+    }
+    if (!line.trim()) { i++; continue; }
+    const para = [];
+    while (i < lines.length && lines[i].trim() && !/^(```|#{1,3}\s|>|\s*[-*+]\s|\s*\d+[.)]\s)/.test(lines[i])) para.push(lines[i++]);
+    frag.append(h('p', {}, mdInline(para.join(' '))));
+  }
+  return frag;
+}
+
 class HttpError extends Error {
   constructor(status, msg) { super(msg); this.status = status; }
 }
@@ -106,7 +174,9 @@ async function boot() {
   $('version').textContent = `Server ${me.version}`;
   $('tab-users-btn').hidden = me.role !== 'admin';
   if (me.role === 'admin') await loadViewing();
-  showTab(currentTab);
+  const m = location.hash.match(/^#n=(.+)$/);
+  if (m) openMessage(decodeURIComponent(m[1]));
+  else showTab(currentTab);
 }
 
 // ---------- admin: which user to view ----------
@@ -131,26 +201,74 @@ function showTab(name) {
   currentTab = name;
   for (const b of document.querySelectorAll('.tabs button')) b.classList.toggle('active', b.dataset.tab === name);
   for (const t of Object.keys(loaders)) $(`tab-${t}`).hidden = t !== name;
+  $('detail').hidden = true;
+  if (location.hash) history.replaceState(null, '', location.pathname);
   $('viewing').hidden = !(me.role === 'admin' && ['inbox', 'senders', 'devices'].includes(name));
   loaders[name]().catch((e) => { if (e.status !== 401) toast(e.message); });
 }
 
-// Inbox
+// Inbox and archive
+let inboxState = 'active';
+
+function untilText(iso) {
+  const ms = new Date(iso).getTime() - Date.now();
+  if (ms <= 0) return 'soon';
+  const h = Math.round(ms / 3600000);
+  return h < 48 ? `in ${Math.max(1, h)} h` : `in ${Math.round(h / 24)} days`;
+}
+
+async function archiveMessage(id) { await api(`/api/messages/${id}/archive`, { method: 'POST' }); }
+async function deleteMessage(id) { await api(`/api/messages/${id}`, { method: 'DELETE' }); }
+
 async function loadInbox() {
-  const { messages } = await api(scoped('/api/history'));
+  $('inbox-active').classList.toggle('active', inboxState === 'active');
+  $('inbox-archived').classList.toggle('active', inboxState === 'archived');
+  $('inbox-note').textContent = inboxState === 'active'
+    ? 'Notifications move to the archive when their timer ends.'
+    : 'Archived notifications are deleted 30 days after they were archived.';
+  const { messages } = await api(scoped(`/api/history?state=${inboxState}`));
   const list = $('inbox-list');
   list.replaceChildren();
-  if (!messages.length) return list.append(h('li', { class: 'empty' }, 'No notifications yet.'));
+  if (!messages.length) return list.append(h('li', { class: 'empty' }, inboxState === 'active' ? 'No notifications.' : 'Archive is empty.'));
   for (const m of messages) {
-    list.append(h('li', { class: 'item' },
+    const when = inboxState === 'active'
+      ? `archives ${untilText(m.expiresAt)}`
+      : `deleted ${untilText(new Date(new Date(m.archivedAt).getTime() + 30 * 86400000).toISOString())}`;
+    const stop = (fn) => async (ev) => { ev.stopPropagation(); try { await fn(); loadInbox(); } catch (e) { toast(e.message); } };
+    list.append(h('li', { class: 'item clickable', onclick: () => openMessage(m.id) },
       h('div', { class: 'head' },
         h('span', { class: 'title' }, m.title ? `${m.senderName} · ${m.title}` : m.senderName),
         h('span', { class: 'meta' }, ago(m.createdAt))),
       h('p', { class: 'body' }, m.body),
-      h('div', { class: 'meta' },
-        m.url && /^https?:\/\//.test(m.url) ? h('a', { href: m.url, target: '_blank', rel: 'noopener noreferrer' }, m.url) : null,
-        ` · delivered ${m.delivered}/${m.sent}`)));
+      h('div', { class: 'meta' }, [m.description ? 'details · ' : '', m.url ? 'link · ' : '', when].join('')),
+      h('div', { class: 'row actions' },
+        inboxState === 'active' ? h('button', { class: 'ghost', onclick: stop(() => archiveMessage(m.id)) }, 'Archive') : null,
+        h('button', { class: 'ghost danger', onclick: stop(() => deleteMessage(m.id)) }, 'Delete'))));
   }
+}
+
+// One notification
+async function openMessage(id) {
+  let m;
+  try { m = await api(`/api/messages/${encodeURIComponent(id)}`); }
+  catch (e) { if (e.status !== 401) { toast(e.status === 404 ? 'That notification no longer exists' : e.message); showTab('inbox'); } return; }
+  for (const t of Object.keys(loaders)) $(`tab-${t}`).hidden = true;
+  $('viewing').hidden = true;
+  $('detail').hidden = false;
+  $('detail-title').textContent = m.title ? `${m.senderName} · ${m.title}` : m.senderName;
+  const archived = m.archivedAt && !m.archivedAt.startsWith('0001');
+  $('detail-meta').textContent = `${new Date(m.createdAt).toLocaleString()} · ` +
+    (archived ? 'archived' : `archives ${untilText(m.expiresAt)}`);
+  $('detail-body').textContent = m.body;
+  $('detail-desc').replaceChildren(renderMarkdown(m.description || ''));
+  const link = $('detail-link');
+  link.replaceChildren();
+  const href = m.url ? safeHref(m.url) : null;
+  if (href) link.append(h('a', { href, target: '_blank', rel: 'noopener noreferrer', class: 'button' }, 'Open link'), h('span', { class: 'meta' }, href));
+  $('detail-archive').hidden = archived;
+  $('detail-archive').onclick = async () => { try { await archiveMessage(m.id); toast('Archived'); showTab('inbox'); } catch (e) { toast(e.message); } };
+  $('detail-delete').onclick = confirmThen('Delete this notification?', async () => { await deleteMessage(m.id); showTab('inbox'); });
+  history.replaceState(null, '', `#n=${encodeURIComponent(m.id)}`);
 }
 
 // Senders
@@ -164,7 +282,8 @@ function curlBlock(label, cmd) {
 function showSenderToken(r) {
   const origin = location.origin;
   const register = `curl -X POST ${origin}/api/register \\\n  -H "content-type: application/json" \\\n  -d '{"token":"${r.token}"}'`;
-  const notify = `curl -X POST ${origin}/api/notify \\\n  -H "authorization: Bearer <senderKey>" \\\n  -H "content-type: application/json" \\\n  -d '{"title":"Hello","body":"It works","url":"${r.url}"}'`;
+  const notify = `curl -X POST ${origin}/api/notify \\\n  -H "authorization: Bearer <senderKey>" \\\n  -H "content-type: application/json" \\\n  -d '{"title":"Hello","body":"It works"}'`;
+  const mcp = `claude mcp add --transport http notifyhub ${origin}/mcp \\\n  --header "Authorization: Bearer <senderKey>"`;
   const box = $('sender-result');
   box.replaceChildren(
     h('h3', {}, `One-time token for ${r.name}` + (r.user !== me.user ? ` (user ${r.user})` : '')),
@@ -173,6 +292,8 @@ function showSenderToken(r) {
       h('button', { class: 'ghost', type: 'button', onclick: () => copy(r.token) }, 'Copy')),
     curlBlock('1. Exchange for a sender key', register),
     curlBlock('2. Send a notification', notify),
+    h('p', { class: 'muted small' }, 'Optional fields: "description" (Markdown, shown in the app), "url" (a link), "expires_in" (e.g. "12h"; default 3 days).'),
+    curlBlock('Or use it as an MCP server (e.g. Claude Code)', mcp),
     h('button', { class: 'ghost', type: 'button', onclick: () => { box.hidden = true; } }, 'Done'));
   box.hidden = false;
 }
@@ -185,7 +306,6 @@ async function loadSenders() {
   for (const s of senders) {
     list.append(h('li', { class: `item${s.revoked ? ' revoked' : ''}` },
       h('div', { class: 'head' }, h('span', { class: 'title' }, s.name), h('span', { class: 'meta' }, s.revoked ? 'revoked' : `${s.count} sent`)),
-      h('div', { class: 'meta' }, s.url),
       h('div', { class: 'meta' }, `Last used ${ago(s.lastUsed)}`),
       h('div', { class: 'row actions' },
         s.revoked ? null : h('button', { class: 'ghost danger', onclick: confirmThen(`Revoke ${s.name}? Its key stops working.`, async () => { await api(`/api/senders/${s.id}/revoke`, { method: 'POST' }); loadSenders(); }) }, 'Revoke'),
@@ -197,7 +317,6 @@ async function loadSenders() {
   for (const p of pending) {
     pl.append(h('li', { class: 'item' },
       h('div', { class: 'head' }, h('span', { class: 'title' }, p.name), h('span', { class: 'meta' }, `expires ${new Date(p.expiresAt).toLocaleTimeString()}`)),
-      h('div', { class: 'meta' }, p.url),
       h('div', { class: 'row actions' },
         h('button', { class: 'ghost danger', onclick: confirmThen('Cancel this token?', async () => { await api(`/api/pending/${p.id}`, { method: 'DELETE' }); loadSenders(); }) }, 'Cancel'))));
   }
@@ -316,12 +435,15 @@ function wire() {
   $('viewing-user').addEventListener('change', () => { viewUser = $('viewing-user').value; showTab(currentTab); });
 
   $('inbox-refresh').addEventListener('click', () => loadInbox().catch((e) => toast(e.message)));
-  $('inbox-clear').addEventListener('click', confirmThen('Clear all notifications from this inbox?', async () => { await api(scoped('/api/history'), { method: 'DELETE' }); loadInbox(); }));
+  $('inbox-active').addEventListener('click', () => { inboxState = 'active'; loadInbox().catch((e) => toast(e.message)); });
+  $('inbox-archived').addEventListener('click', () => { inboxState = 'archived'; loadInbox().catch((e) => toast(e.message)); });
+  $('inbox-clear').addEventListener('click', confirmThen('Delete every notification in this view?', async () => { await api(scoped(`/api/history?state=${inboxState}`), { method: 'DELETE' }); loadInbox(); }));
+  $('detail-back').addEventListener('click', () => showTab('inbox'));
 
   $('sender-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     try {
-      const r = await api(scoped('/api/senders'), { method: 'POST', body: { name: $('sender-name').value, url: $('sender-url').value } });
+      const r = await api(scoped('/api/senders'), { method: 'POST', body: { name: $('sender-name').value } });
       $('sender-form').reset();
       showSenderToken(r);
       loadSenders();
@@ -364,11 +486,13 @@ function wire() {
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !$('app').hidden && currentTab === 'inbox') loadInbox().catch(() => {});
+    if (document.visibilityState === 'visible' && !$('app').hidden && currentTab === 'inbox' && $('detail').hidden) loadInbox().catch(() => {});
   });
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', (ev) => {
-      if (ev.data && ev.data.type === 'push' && !$('app').hidden && currentTab === 'inbox') loadInbox().catch(() => {});
+      if (!ev.data || $('app').hidden) return;
+      if (ev.data.type === 'open' && ev.data.id) openMessage(ev.data.id);
+      else if (ev.data.type === 'push' && currentTab === 'inbox' && $('detail').hidden) loadInbox().catch(() => {});
     });
   }
 }

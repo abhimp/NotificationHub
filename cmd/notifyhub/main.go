@@ -47,7 +47,7 @@ Users (talk to the running server with the local admin key; run as root):
   user add NAME [--admin]        create a user (asks for the password)
   user passwd NAME               set a user's password (logs out their devices)
   user del NAME                  delete a user and all their data
-  sender add USER NAME URL       one-time registration token for a sender of USER
+  sender add USER NAME           one-time registration token for a sender of USER
   reset-admin                    rotate the local admin key
 
 Passwords are read from the terminal, or from stdin when it isn't one.
@@ -126,6 +126,7 @@ func serve(cfg *hub.Config) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	go srv.RunSweeper(ctx) // archives expired notifications, deletes old archived ones
 	errc := make(chan error, 1)
 	go func() { errc <- hs.Serve(ln) }()
 	select {
@@ -313,8 +314,8 @@ func listUsers(cfg *hub.Config) error {
 }
 
 func senderCmd(cfg *hub.Config, args []string) error {
-	if len(args) != 4 || args[0] != "add" {
-		return errors.New("usage: notifyhub sender add USER NAME URL")
+	if len(args) != 3 || args[0] != "add" {
+		return errors.New("usage: notifyhub sender add USER NAME")
 	}
 	var out struct {
 		Token     string    `json:"token"`
@@ -322,7 +323,7 @@ func senderCmd(cfg *hub.Config, args []string) error {
 		ExpiresAt time.Time `json:"expiresAt"`
 	}
 	path := "/api/senders?user=" + url.QueryEscape(args[1])
-	if err := adminCall(cfg, "POST", path, map[string]string{"name": args[2], "url": args[3]}, &out); err != nil {
+	if err := adminCall(cfg, "POST", path, map[string]string{"name": args[2]}, &out); err != nil {
 		return err
 	}
 	fmt.Printf(`One-time registration token for %q (expires %s):

@@ -110,3 +110,18 @@ select {
 .viewing label { flex-direction: row; align-items: center; gap: .5rem; }
 .badge { font-size: .75rem; padding: .1rem .5rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
 .badge.admin { border-color: var(--accent); color: var(--accent); }
+
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; background: transparent; color: var(--muted); }
+.seg button.active { background: var(--accent); color: var(--accent-text); }
+.item.clickable { cursor: pointer; }
+.item.clickable:hover { border-color: var(--accent); }
+.md { overflow-wrap: anywhere; }
+.md:empty { display: none; }
+.md h1, .md h2, .md h3 { font-size: 1rem; margin: .8rem 0 .3rem; }
+.md p { margin: .4rem 0; }
+.md ul, .md ol { margin: .3rem 0; padding-left: 1.3rem; }
+.md blockquote { margin: .4rem 0; padding-left: .7rem; border-left: 3px solid var(--border); color: var(--muted); }
+.md code { background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 0 .25rem; }
+.md pre code { border: 0; padding: 0; }
+.md a { color: var(--accent); }

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,14 +26,19 @@ import (
 const (
 	maxBodyRunes   = 500
 	maxTitleRunes  = 100
+	maxDescRunes   = 10000
 	maxNameRunes   = 60
-	maxURLBytes    = 512
+	maxURLBytes    = 2048
+	defaultTTL     = 3 * 24 * time.Hour // active time of a notification
+	minTTL         = time.Minute
+	maxTTL         = 90 * 24 * time.Hour
+	archiveKeep    = 30 * 24 * time.Hour // archived notifications are deleted after this
 	maxSubsPerSess = 10
 	minPassword    = 8
 	maxPassword    = 72 // bcrypt limit, in bytes
 	adminKeyFile   = "admin-key.txt"
 	adminHashFile  = "admin-key.sha256"
-	requestMaxBody = 16 << 10
+	requestMaxBody = 64 << 10
 )
 
 // bcryptCost is a variable so tests can lower it.
@@ -151,6 +157,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/register", s.handleRegister)
 	mux.HandleFunc("POST /api/notify", s.handleNotify)
 	mux.HandleFunc("POST /api/login", s.handleLogin)
+	mux.HandleFunc("/mcp", s.handleMCP)
 
 	// Any logged-in user (admins may pass ?user= to act on another user).
 	user := func(pattern string, h func(http.ResponseWriter, *http.Request, actor)) {
@@ -169,6 +176,9 @@ func (s *Server) Handler() http.Handler {
 	user("DELETE /api/pending/{id}", s.handleDeletePending)
 	user("GET /api/history", s.handleHistory)
 	user("DELETE /api/history", s.handleClearHistory)
+	user("GET /api/messages/{id}", s.handleGetMessage)
+	user("POST /api/messages/{id}/archive", s.handleArchiveMessage)
+	user("DELETE /api/messages/{id}", s.handleDeleteMessage)
 	user("POST /api/test", s.handleTest)
 
 	// Admins only.
@@ -300,10 +310,6 @@ func parseWebURL(raw string) (*url.URL, error) {
 		return nil, errors.New("bad url")
 	}
 	return u, nil
-}
-
-func sameOrigin(a, b *url.URL) bool {
-	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
 }
 
 func deviceNameFromUA(ua string) string {
@@ -597,7 +603,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		if found == nil || findUser(st, found.User) == nil {
 			return errStatus(http.StatusUnauthorized, "invalid or expired token")
 		}
-		sender = &Sender{ID: newID(), User: found.User, Name: found.Name, URL: found.URL, KeyHash: HashSecret(key), CreatedAt: now}
+		sender = &Sender{ID: newID(), User: found.User, Name: found.Name, KeyHash: HashSecret(key), CreatedAt: now}
 		st.Senders = append(st.Senders, sender)
 		return nil
 	})
@@ -609,70 +615,122 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"senderId": sender.ID, "name": sender.Name, "key": key})
 }
 
+// senderByKey returns the active sender with this key.
+func (s *Server) senderByKey(key string) (Sender, bool) {
+	if key == "" {
+		return Sender{}, false
+	}
+	hash := HashSecret(key)
+	var sender Sender
+	ok := false
+	s.store.Read(func(st *State) {
+		for _, x := range st.Senders {
+			if x.KeyHash == hash && !x.Revoked && findUser(st, x.User) != nil {
+				sender, ok = *x, true
+				break
+			}
+		}
+	})
+	return sender, ok
+}
+
+// sendInput is what a sender sends, over REST or MCP.
+type sendInput struct {
+	Title       string `json:"title"`
+	Body        string `json:"body"`
+	Description string `json:"description"`
+	URL         string `json:"url"`
+	ExpiresIn   string `json:"expires_in"`
+}
+
+// parseTTL accepts Go durations ("90m", "12h", "1h30m") and days ("3d").
+func parseTTL(v string) (time.Duration, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return defaultTTL, nil
+	}
+	var d time.Duration
+	if strings.HasSuffix(v, "d") {
+		n, err := strconv.Atoi(strings.TrimSuffix(v, "d"))
+		if err != nil {
+			return 0, errStatus(http.StatusBadRequest, "expires_in: use e.g. 30m, 12h or 3d")
+		}
+		d = time.Duration(n) * 24 * time.Hour
+	} else {
+		var err error
+		if d, err = time.ParseDuration(v); err != nil {
+			return 0, errStatus(http.StatusBadRequest, "expires_in: use e.g. 30m, 12h or 3d")
+		}
+	}
+	if d < minTTL || d > maxTTL {
+		return 0, errStatus(http.StatusBadRequest, "expires_in must be between 1m and 90d")
+	}
+	return d, nil
+}
+
+// send validates in and delivers it as sender.
+func (s *Server) send(ctx context.Context, sender Sender, in sendInput) (*Message, error) {
+	body := strings.TrimSpace(in.Body)
+	if body == "" {
+		return nil, errStatus(http.StatusBadRequest, "body is required")
+	}
+	link := ""
+	if raw := strings.TrimSpace(in.URL); raw != "" {
+		u, err := parseWebURL(raw)
+		if err != nil {
+			return nil, errStatus(http.StatusBadRequest, "url must be an absolute http(s) URL of at most %d bytes", maxURLBytes)
+		}
+		link = u.String()
+	}
+	desc := strings.TrimSpace(in.Description)
+	if utf8.RuneCountInString(desc) > maxDescRunes {
+		return nil, errStatus(http.StatusBadRequest, "description must be at most %d characters", maxDescRunes)
+	}
+	ttl, err := parseTTL(in.ExpiresIn)
+	if err != nil {
+		return nil, err
+	}
+	// Hub-wide cap, checked last so rejected requests don't use it up.
+	if !s.limGlobal.allow("*", s.now()) {
+		return nil, errStatus(http.StatusTooManyRequests, "hub-wide notification limit reached")
+	}
+	now := s.now()
+	msg := &Message{ID: newID(), User: sender.User, SenderID: sender.ID, SenderName: sender.Name,
+		Title: truncRunes(strings.TrimSpace(in.Title), maxTitleRunes), Body: truncRunes(body, maxBodyRunes),
+		Description: desc, URL: link, CreatedAt: now, ExpiresAt: now.Add(ttl)}
+	return msg, s.deliver(ctx, msg)
+}
+
 func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 	if s.limited(w, r, s.limNotify, "") {
 		return
 	}
-	var sender Sender
-	ok := false
-	if tok := bearer(r); tok != "" {
-		hash := HashSecret(tok)
-		s.store.Read(func(st *State) {
-			for _, x := range st.Senders {
-				if x.KeyHash == hash && !x.Revoked && findUser(st, x.User) != nil {
-					sender, ok = *x, true
-					break
-				}
-			}
-		})
-	}
+	sender, ok := s.senderByKey(bearer(r))
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "invalid, revoked or missing sender key")
 		return
 	}
-	var in struct {
-		Title string `json:"title"`
-		Body  string `json:"body"`
-		URL   string `json:"url"`
-	}
+	var in sendInput
 	if err := readJSON(w, r, &in); err != nil {
 		writeError(w, err)
 		return
 	}
-	body := strings.TrimSpace(in.Body)
-	if body == "" {
-		writeErr(w, http.StatusBadRequest, "body is required")
-		return
-	}
-	// Links may only point at the sender's own origin.
-	target := sender.URL
-	if in.URL != "" {
-		base, err1 := url.Parse(sender.URL)
-		u, err2 := parseWebURL(in.URL)
-		if err1 == nil && err2 == nil && sameOrigin(u, base) {
-			target = u.String()
-		}
-	}
-	// Hub-wide cap, checked last so rejected requests don't use it up.
-	if !s.limGlobal.allow("*", s.now()) {
-		w.Header().Set("Retry-After", "60")
-		writeErr(w, http.StatusTooManyRequests, "hub-wide notification limit reached")
-		return
-	}
-	msg, err := s.deliver(r.Context(), sender.User, sender.ID, sender.Name,
-		truncRunes(strings.TrimSpace(in.Title), maxTitleRunes), truncRunes(body, maxBodyRunes), target)
+	msg, err := s.send(r.Context(), sender, in)
 	if err != nil {
+		if ae, ok := err.(*apiError); ok && ae.status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "60")
+		}
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": msg.ID, "sent": msg.Sent, "delivered": msg.Delivered})
+	writeJSON(w, http.StatusOK, map[string]any{"id": msg.ID, "sent": msg.Sent, "delivered": msg.Delivered, "expiresAt": msg.ExpiresAt})
 }
 
-// deliver pushes a message to every subscription of user and records it in
-// that user's history.
-func (s *Server) deliver(ctx context.Context, user, senderID, senderName, title, body, target string) (*Message, error) {
-	msg := &Message{ID: newID(), User: user, SenderID: senderID, SenderName: senderName, Title: title,
-		Body: body, URL: target, CreatedAt: s.now()}
+// deliver pushes msg to every subscription of msg.User and stores it in
+// that user's history. Only the title and body go into the push; the
+// description and link stay on the server.
+func (s *Server) deliver(ctx context.Context, msg *Message) error {
+	user := msg.User
 	var subs []Subscription
 	var keys VAPIDKeys
 	s.store.Read(func(st *State) {
@@ -683,11 +741,11 @@ func (s *Server) deliver(ctx context.Context, user, senderID, senderName, title,
 			}
 		}
 	})
-	full := senderName
-	if title != "" {
-		full += " · " + title
+	full := msg.SenderName
+	if msg.Title != "" {
+		full += " · " + msg.Title
 	}
-	payload := encodePayload(pushPayload{ID: msg.ID, Title: full, Body: body, URL: target, TS: msg.CreatedAt.UnixMilli()})
+	payload := encodePayload(pushPayload{ID: msg.ID, Title: full, Body: msg.Body, TS: msg.CreatedAt.UnixMilli()})
 
 	// Delivery shouldn't be cut short if the caller disconnects.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -710,7 +768,7 @@ func (s *Server) deliver(ctx context.Context, user, senderID, senderName, title,
 			st.Subscriptions = keep
 		}
 		for _, x := range st.Senders {
-			if x.ID == senderID {
+			if x.ID == msg.SenderID {
 				x.LastUsed = msg.CreatedAt
 				x.Count++
 			}
@@ -739,7 +797,7 @@ func (s *Server) deliver(ctx context.Context, user, senderID, senderName, title,
 	if len(gone) > 0 {
 		log.Printf("removed %d expired subscription(s)", len(gone))
 	}
-	return msg, err
+	return err
 }
 
 // ---- own account ----
@@ -930,7 +988,6 @@ func (s *Server) handleListSenders(w http.ResponseWriter, r *http.Request, a act
 	type senderView struct {
 		ID        string    `json:"id"`
 		Name      string    `json:"name"`
-		URL       string    `json:"url"`
 		CreatedAt time.Time `json:"createdAt"`
 		LastUsed  time.Time `json:"lastUsed,omitempty"`
 		Count     int       `json:"count"`
@@ -939,7 +996,6 @@ func (s *Server) handleListSenders(w http.ResponseWriter, r *http.Request, a act
 	type pendingView struct {
 		ID        string    `json:"id"`
 		Name      string    `json:"name"`
-		URL       string    `json:"url"`
 		ExpiresAt time.Time `json:"expiresAt"`
 	}
 	senders := []senderView{}
@@ -948,12 +1004,12 @@ func (s *Server) handleListSenders(w http.ResponseWriter, r *http.Request, a act
 	s.store.Read(func(st *State) {
 		for _, x := range st.Senders {
 			if x.User == user {
-				senders = append(senders, senderView{x.ID, x.Name, x.URL, x.CreatedAt, x.LastUsed, x.Count, x.Revoked})
+				senders = append(senders, senderView{x.ID, x.Name, x.CreatedAt, x.LastUsed, x.Count, x.Revoked})
 			}
 		}
 		for _, p := range st.PendingSenders {
 			if p.User == user && now.Before(p.ExpiresAt) {
-				pending = append(pending, pendingView{p.ID, p.Name, p.URL, p.ExpiresAt})
+				pending = append(pending, pendingView{p.ID, p.Name, p.ExpiresAt})
 			}
 		}
 	})
@@ -968,7 +1024,6 @@ func (s *Server) handleCreateSender(w http.ResponseWriter, r *http.Request, a ac
 	}
 	var in struct {
 		Name string `json:"name"`
-		URL  string `json:"url"`
 	}
 	if err := readJSON(w, r, &in); err != nil {
 		writeError(w, err)
@@ -979,14 +1034,9 @@ func (s *Server) handleCreateSender(w http.ResponseWriter, r *http.Request, a ac
 		writeErr(w, http.StatusBadRequest, "name is required")
 		return
 	}
-	u, err := parseWebURL(strings.TrimSpace(in.URL))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "url must be an absolute http(s) URL")
-		return
-	}
 	token := NewSecret()
 	now := s.now()
-	p := &PendingSender{ID: newID(), User: user, Name: name, URL: u.String(), TokenHash: HashSecret(token),
+	p := &PendingSender{ID: newID(), User: user, Name: name, TokenHash: HashSecret(token),
 		CreatedAt: now, ExpiresAt: now.Add(s.cfg.TokenTTL)}
 	err = s.store.Update(func(st *State) error {
 		var keep []*PendingSender
@@ -1002,7 +1052,7 @@ func (s *Server) handleCreateSender(w http.ResponseWriter, r *http.Request, a ac
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": p.ID, "user": user, "name": p.Name, "url": p.URL, "token": token, "expiresAt": p.ExpiresAt})
+	writeJSON(w, http.StatusOK, map[string]any{"id": p.ID, "user": user, "name": p.Name, "token": token, "expiresAt": p.ExpiresAt})
 }
 
 func (s *Server) handleRevokeSender(w http.ResponseWriter, r *http.Request, a actor) {
@@ -1046,8 +1096,24 @@ func (s *Server) handleDeletePending(w http.ResponseWriter, r *http.Request, a a
 
 // ---- history and test ----
 
+// wantArchived reads ?state=active (default) or ?state=archived.
+func wantArchived(r *http.Request) (bool, error) {
+	switch r.URL.Query().Get("state") {
+	case "", "active":
+		return false, nil
+	case "archived":
+		return true, nil
+	}
+	return false, errStatus(http.StatusBadRequest, "state must be active or archived")
+}
+
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, a actor) {
 	user, err := s.target(r, a)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	archived, err := wantArchived(r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -1055,8 +1121,8 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, a actor) 
 	msgs := []Message{}
 	s.store.Read(func(st *State) {
 		for i := len(st.History) - 1; i >= 0; i-- {
-			if st.History[i].User == user {
-				msgs = append(msgs, *st.History[i])
+			if m := st.History[i]; m.User == user && m.archived() == archived {
+				msgs = append(msgs, *m)
 			}
 		}
 	})
@@ -1069,10 +1135,15 @@ func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request, a ac
 		writeError(w, err)
 		return
 	}
+	archived, err := wantArchived(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	s.mutate(w, func(st *State) error {
 		var keep []*Message
 		for _, m := range st.History {
-			if m.User != user {
+			if m.User != user || m.archived() != archived {
 				keep = append(keep, m)
 			}
 		}
@@ -1081,14 +1152,121 @@ func (s *Server) handleClearHistory(w http.ResponseWriter, r *http.Request, a ac
 	})
 }
 
+func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request, a actor) {
+	id := r.PathValue("id")
+	var msg *Message
+	s.store.Read(func(st *State) {
+		for _, m := range st.History {
+			if m.ID == id && owns(a, m.User) {
+				c := *m
+				msg = &c
+			}
+		}
+	})
+	if msg == nil {
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, msg)
+}
+
+func (s *Server) handleArchiveMessage(w http.ResponseWriter, r *http.Request, a actor) {
+	id := r.PathValue("id")
+	now := s.now()
+	s.mutate(w, func(st *State) error {
+		for _, m := range st.History {
+			if m.ID == id && owns(a, m.User) {
+				if !m.archived() {
+					m.ArchivedAt = now
+				}
+				return nil
+			}
+		}
+		return errStatus(http.StatusNotFound, "not found")
+	})
+}
+
+func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request, a actor) {
+	id := r.PathValue("id")
+	s.mutate(w, func(st *State) error {
+		for i, m := range st.History {
+			if m.ID == id && owns(a, m.User) {
+				st.History = append(st.History[:i], st.History[i+1:]...)
+				return nil
+			}
+		}
+		return errStatus(http.StatusNotFound, "not found")
+	})
+}
+
+// sweep archives notifications whose timer has run out and deletes those
+// archived longer than archiveKeep.
+func (s *Server) sweep(now time.Time) error {
+	changed := false
+	s.store.Read(func(st *State) {
+		for _, m := range st.History {
+			if m.ExpiresAt.IsZero() || (!m.archived() && !now.Before(m.ExpiresAt)) ||
+				(m.archived() && !now.Before(m.ArchivedAt.Add(archiveKeep))) {
+				changed = true
+				return
+			}
+		}
+	})
+	if !changed {
+		return nil
+	}
+	archived, deleted := 0, 0
+	err := s.store.Update(func(st *State) error {
+		var keep []*Message
+		for _, m := range st.History {
+			if m.ExpiresAt.IsZero() { // from before timers existed
+				m.ExpiresAt = m.CreatedAt.Add(defaultTTL)
+			}
+			if !m.archived() && !now.Before(m.ExpiresAt) {
+				m.ArchivedAt = m.ExpiresAt
+				archived++
+			}
+			if m.archived() && !now.Before(m.ArchivedAt.Add(archiveKeep)) {
+				deleted++
+				continue
+			}
+			keep = append(keep, m)
+		}
+		st.History = keep
+		return nil
+	})
+	if archived+deleted > 0 {
+		log.Printf("notifications: %d archived, %d deleted", archived, deleted)
+	}
+	return err
+}
+
+// RunSweeper runs sweep every minute until ctx ends.
+func (s *Server) RunSweeper(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		if err := s.sweep(s.now()); err != nil {
+			log.Printf("sweep: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
 func (s *Server) handleTest(w http.ResponseWriter, r *http.Request, a actor) {
 	user, err := s.target(r, a)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	msg, err := s.deliver(r.Context(), user, "", "Notify Hub", "Test", "Test notification for "+user+".", "/")
-	if err != nil {
+	now := s.now()
+	msg := &Message{ID: newID(), User: user, SenderName: "Notify Hub", Title: "Test",
+		Body: "Test notification for " + user + ".", CreatedAt: now, ExpiresAt: now.Add(defaultTTL)}
+	if err := s.deliver(r.Context(), msg); err != nil {
 		writeError(w, err)
 		return
 	}

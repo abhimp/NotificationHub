@@ -46,20 +46,40 @@
 
     <section id="tab-inbox" class="tab">
       <div class="row between">
-        <h2>Inbox</h2>
+        <div class="seg">
+          <button id="inbox-active" class="active">Inbox</button>
+          <button id="inbox-archived">Archive</button>
+        </div>
         <div class="row">
           <button id="inbox-refresh" class="ghost">Refresh</button>
           <button id="inbox-clear" class="ghost danger">Clear</button>
         </div>
       </div>
+      <p id="inbox-note" class="muted small"></p>
       <ul id="inbox-list" class="list"></ul>
+    </section>
+
+    <section id="detail" class="tab" hidden>
+      <button id="detail-back" class="ghost">← Back</button>
+      <article class="card stack">
+        <div class="head">
+          <h2 id="detail-title"></h2>
+        </div>
+        <div id="detail-meta" class="meta"></div>
+        <p id="detail-body" class="body"></p>
+        <div id="detail-desc" class="md"></div>
+        <div id="detail-link" class="row"></div>
+        <div class="row actions">
+          <button id="detail-archive" class="ghost">Archive</button>
+          <button id="detail-delete" class="ghost danger">Delete</button>
+        </div>
+      </article>
     </section>
 
     <section id="tab-senders" class="tab" hidden>
       <h2>Add sender</h2>
       <form id="sender-form" class="card stack">
         <label>Name <input id="sender-name" required maxlength="60" placeholder="CI builds"></label>
-        <label>URL <input id="sender-url" type="url" required placeholder="https://ci.example.com"></label>
         <button type="submit">Create one-time token</button>
       </form>
       <div id="sender-result" class="card stack" hidden></div>
