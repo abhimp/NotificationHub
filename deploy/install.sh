@@ -51,6 +51,7 @@ Options:
   --keep N      Archived versions to keep, including the active one (default $KEEP)
   --force       Replace an archived binary that has the same version but different content
   --no-start    Install files but don't (re)start the service
+  --listen ADDR Set LISTEN in the config (e.g. 127.0.0.1:7865) before starting
 
 Environment: PREFIX (default /opt/notifyhub), KEEP, HEALTH_TIMEOUT (seconds),
              CLI_LINK (default /usr/local/bin/notifyhub; set empty to skip)
@@ -170,6 +171,20 @@ write_nginx_snippet() {
     mv -f "$tmp" "$NGINX_SNIPPET"
     log "wrote $NGINX_SNIPPET (reload nginx if it already includes it)"
   fi
+}
+
+# --listen: make LISTEN in the config match, replacing or adding the line.
+set_listen() {
+  [[ -n ${LISTEN_ADDR:-} ]] || return 0
+  if [[ $(conf_get LISTEN) == "$LISTEN_ADDR" ]]; then
+    return 0
+  fi
+  if grep -Eq '^[[:space:]]*LISTEN[[:space:]]*=' "$CONF"; then
+    sed -i -E "s|^[[:space:]]*LISTEN[[:space:]]*=.*|LISTEN=$LISTEN_ADDR|" "$CONF"
+  else
+    printf '\nLISTEN=%s\n' "$LISTEN_ADDR" >>"$CONF"
+  fi
+  log "set LISTEN=$LISTEN_ADDR in $CONF"
 }
 
 link_cli() {
@@ -414,6 +429,7 @@ cmd_install() {
   ensure_dirs
   write_config
   migrate_config
+  set_listen
   write_nginx_snippet
 
   local dst="$ARCHIVE/notifyhub-$ver" added=0
@@ -560,6 +576,7 @@ main() {
     case "$1" in
       --keep) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "--keep needs a positive number"; KEEP="$2"; shift 2 ;;
       --force) FORCE=1; shift ;;
+      --listen) [[ ${2:-} =~ ^[^[:space:]]+:[0-9]{1,5}$ ]] || die "--listen needs HOST:PORT"; LISTEN_ADDR="$2"; shift 2 ;;
       --no-start) NO_START=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) args+=("$1"); shift ;;

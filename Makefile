@@ -9,9 +9,12 @@ ARCHES  ?= amd64 arm64
 LDFLAGS := -s -w -X main.version=$(VERSION)
 GOFLAGS := -trimpath
 
-.PHONY: all build package test vet icons clean
+.PHONY: all build package test vet icons clean version
 
 all: test build
+
+version:
+	@echo $(VERSION)
 
 build: $(foreach a,$(ARCHES),dist/notifyhub-$(VERSION)-linux-$(a))
 
