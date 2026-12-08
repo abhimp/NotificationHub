@@ -189,6 +189,7 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /api/users", s.handleCreateUser)
 	admin("DELETE /api/users/{name}", s.handleDeleteUser)
 	admin("POST /api/users/{name}/password", s.handleSetUserPassword)
+	admin("POST /api/users/{name}/role", s.handleSetUserRole)
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not found")
@@ -1458,6 +1459,46 @@ func (s *Server) handleSetUserPassword(w http.ResponseWriter, r *http.Request, a
 			keep = a.SessionID // an admin resetting their own password stays logged in here
 		}
 		dropSessions(st, name, keep)
+		return nil
+	})
+}
+
+// handleSetUserRole switches a user between user and admin. The hub always
+// keeps at least one admin. The change applies to the user's existing
+// logins immediately.
+func (s *Server) handleSetUserRole(w http.ResponseWriter, r *http.Request, a actor) {
+	name := r.PathValue("name")
+	var in struct {
+		Role string `json:"role"`
+	}
+	if err := readJSON(w, r, &in); err != nil {
+		writeError(w, err)
+		return
+	}
+	if in.Role != RoleUser && in.Role != RoleAdmin {
+		writeErr(w, http.StatusBadRequest, "role must be user or admin")
+		return
+	}
+	s.mutate(w, func(st *State) error {
+		u := findUser(st, name)
+		if u == nil {
+			return errStatus(http.StatusNotFound, "no such user")
+		}
+		if u.Role == RoleAdmin && in.Role == RoleUser {
+			admins := 0
+			for _, x := range st.Users {
+				if x.Role == RoleAdmin {
+					admins++
+				}
+			}
+			if admins == 1 {
+				return errStatus(http.StatusConflict, "can't remove the last admin")
+			}
+		}
+		if u.Role != in.Role {
+			log.Printf("user %s: role %s -> %s", u.Name, u.Role, in.Role)
+		}
+		u.Role = in.Role
 		return nil
 	})
 }

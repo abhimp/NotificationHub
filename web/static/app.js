@@ -398,6 +398,13 @@ async function loadUsers() {
         h('span', { class: `badge${u.role === 'admin' ? ' admin' : ''}` }, u.role)),
       h('div', { class: 'meta' }, `${u.sessions} device${u.sessions === 1 ? '' : 's'} · ${u.senders} sender${u.senders === 1 ? '' : 's'} · created ${ago(u.createdAt)}`),
       h('div', { class: 'row actions' },
+        h('button', { class: 'ghost', onclick: confirmThen(
+          u.role === 'admin' ? `Remove admin rights from ${u.name}?` : `Make ${u.name} an admin?`,
+          async () => {
+            await api(`/api/users/${encodeURIComponent(u.name)}/role`, { method: 'POST', body: { role: u.role === 'admin' ? 'user' : 'admin' } });
+            if (u.name === me.user) return boot(); // own role changed: reload the app
+            loadUsers();
+          }) }, u.role === 'admin' ? 'Make user' : 'Make admin'),
         h('button', { class: 'ghost', onclick: async () => {
           const pw = prompt(`New password for ${u.name} (at least 8 characters). Their devices will be logged out.`);
           if (!pw) return;
@@ -498,6 +505,6 @@ function wire() {
 }
 
 // Bump ?v= here and in index.html with every release that changes these files.
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=0.3.2', { scope: '/' }).catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=0.3.3', { scope: '/' }).catch(() => {});
 wire();
 boot();

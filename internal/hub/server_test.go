@@ -700,3 +700,28 @@ func TestMCP(t *testing.T) {
 		t.Fatalf("revoked: %d", st)
 	}
 }
+
+func TestRoleChanges(t *testing.T) {
+	h := newHarness(t, nil)
+	h.addUser("root", "rootpassword", RoleAdmin)
+	h.addUser("alice", "alicepassword", RoleUser)
+	root, alice := h.login("root", "rootpassword"), h.login("alice", "alicepassword")
+
+	h.must(403, "POST", "/api/users/alice/role", alice, map[string]string{"role": "admin"}) // users can't promote themselves
+	h.must(400, "POST", "/api/users/alice/role", root, map[string]string{"role": "owner"})
+	h.must(404, "POST", "/api/users/nobody/role", root, map[string]string{"role": "admin"})
+	h.must(409, "POST", "/api/users/root/role", root, map[string]string{"role": "user"}) // last admin
+
+	// Promotion takes effect on existing logins immediately.
+	h.must(200, "POST", "/api/users/alice/role", root, map[string]string{"role": "admin"})
+	if me := h.must(200, "GET", "/api/me", alice, nil); me["role"] != RoleAdmin {
+		t.Fatalf("alice after promotion: %v", me)
+	}
+	h.must(200, "GET", "/api/users", alice, nil)
+
+	// With two admins, one can demote the other (or themselves).
+	h.must(200, "POST", "/api/users/root/role", alice, map[string]string{"role": "user"})
+	h.must(403, "GET", "/api/users", root, nil)
+	h.must(409, "POST", "/api/users/alice/role", alice, map[string]string{"role": "user"})
+	h.must(200, "POST", "/api/users/alice/role", alice, map[string]string{"role": "admin"}) // no-op is fine
+}

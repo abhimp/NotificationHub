@@ -46,6 +46,7 @@ Users (talk to the running server with the local admin key; run as root):
   users                          list users
   user add NAME [--admin]        create a user (asks for the password)
   user passwd NAME               set a user's password (logs out their devices)
+  user role NAME user|admin      change a user's role (at least one admin is kept)
   user del NAME                  delete a user and all their data
   sender add USER NAME           one-time registration token for a sender of USER
   reset-admin                    rotate the local admin key
@@ -252,7 +253,7 @@ func readPassword() (string, error) {
 
 func userCmd(cfg *hub.Config, args []string) error {
 	if len(args) < 2 {
-		return errors.New("usage: notifyhub user add NAME [--admin] | user passwd NAME | user del NAME")
+		return errors.New("usage: notifyhub user add NAME [--admin] | user passwd NAME | user role NAME user|admin | user del NAME")
 	}
 	sub, name := args[0], args[1]
 	switch sub {
@@ -282,6 +283,14 @@ func userCmd(cfg *hub.Config, args []string) error {
 			return err
 		}
 		fmt.Printf("password changed for %s; their devices were logged out\n", name)
+	case "role":
+		if len(args) != 3 {
+			return errors.New("usage: notifyhub user role NAME user|admin")
+		}
+		if err := adminCall(cfg, "POST", "/api/users/"+url.PathEscape(name)+"/role", map[string]string{"role": args[2]}, nil); err != nil {
+			return err
+		}
+		fmt.Printf("%s is now %s\n", name, args[2])
 	case "del":
 		if err := adminCall(cfg, "DELETE", "/api/users/"+url.PathEscape(name), nil, nil); err != nil {
 			return err

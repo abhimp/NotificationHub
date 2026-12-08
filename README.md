@@ -21,7 +21,7 @@ runs under systemd.
 - **Users** log in to the app with a username and password. Each user has their
   own senders, devices and notifications, isolated from other users.
 - **Roles:** `user` (the default) or `admin`. Admins create and delete users,
-  set users' passwords, and can view and manage any user's senders, devices and
+  change users' roles (at least one admin is always kept), set users' passwords, and can view and manage any user's senders, devices and
   notifications (the "Viewing" selector in the app). Everyone can change their
   own password.
 - **Devices:** each login is a device. Turning on notifications in the app
@@ -108,6 +108,7 @@ The CLI talks to the running hub with a local admin key in
 sudo /opt/notifyhub/bin/notifyhub users                      # list users
 sudo /opt/notifyhub/bin/notifyhub user add NAME [--admin]    # asks for the password
 sudo /opt/notifyhub/bin/notifyhub user passwd NAME           # logs out their devices
+sudo /opt/notifyhub/bin/notifyhub user role NAME user|admin  # change role; at least one admin is kept
 sudo /opt/notifyhub/bin/notifyhub user del NAME              # deletes their senders, devices and notifications too
 sudo /opt/notifyhub/bin/notifyhub sender add USER NAME       # one-time sender registration token
 sudo /opt/notifyhub/bin/notifyhub reset-admin                # rotate the local admin key
@@ -203,6 +204,7 @@ environment variables take precedence. Unknown keys are ignored.
 | GET / POST | `/api/users` | admin | list; create `{username, password, role}` |
 | DELETE | `/api/users/{name}` | admin | the last admin can't be deleted |
 | POST | `/api/users/{name}/password` | admin | `{password}`; logs out that user's devices |
+| POST | `/api/users/{name}/role` | admin | `{role}`: `user` or `admin`; the last admin can't be demoted |
 
 User endpoints take `?user=NAME` to act on another user; only admins may use it
 for someone else. Logged-in requests send `Authorization: Bearer <token>`.
