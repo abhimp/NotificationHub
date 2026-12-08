@@ -127,9 +127,9 @@ More devices: **Device → Add a device** in the app issues and downloads a
 │   └── .activations             versions that came up healthy (used by rollback)
 ├── bin/notifyhub -> /opt/notifyhub/archive/notifyhub-0.2.0
 ├── config/
-│   ├── notifyhub.env            root:notifyhub 0640, created once, never overwritten
+│   ├── notifyhub.env            root:<your group> 0640, created once, never overwritten
 │   └── nginx-proxy.conf         root 0600, proxy headers incl. PROXY_SECRET (regenerated)
-└── data/                        notifyhub:notifyhub 0700
+└── data/                        <you>:<your group> 0700
     ├── state.json
     ├── admin-key.txt, admin-key.sha256
     ├── ca/ca.pem, ca/ca-key.pem client CA (nginx's master process reads ca.pem as root)
@@ -140,7 +140,8 @@ More devices: **Device → Add a device** in the app issues and downloads a
 The systemd unit (`/etc/systemd/system/notifyhub.service`) runs
 `/opt/notifyhub/bin/notifyhub -config /opt/notifyhub/config/notifyhub.env serve`.
 That's the **symlink**, so switching versions is an atomic link swap plus a
-restart. The service runs as the unprivileged `notifyhub` user under systemd
+restart. The service runs as the user who ran the installer (the one who
+invoked `sudo`), under systemd
 sandboxing and can write only to `data/`.
 
 ## Installer
@@ -161,7 +162,8 @@ different content; `--no-start` installs without restarting.
 An install or upgrade does the following:
 
 1. Reads the version from `BINARY version`.
-2. Creates the `notifyhub` user and the directories.
+2. Creates the directories. No OS user is created: the service runs as the
+   user who ran the installer.
 3. Writes the default config if none exists, otherwise migrates the existing
    one: an old `AUTH=` line is converted, and a missing `PROXY_SECRET` is added.
 4. Regenerates `nginx-proxy.conf`.

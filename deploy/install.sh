@@ -16,7 +16,10 @@ set -euo pipefail
 
 PREFIX="${PREFIX:-/opt/notifyhub}"
 SERVICE="${SERVICE:-notifyhub}"
-SVC_USER="${SVC_USER:-notifyhub}"
+# The service runs as whoever runs the installer: the user who invoked sudo,
+# or the current user (root only if you're logged in as root). No user is
+# created.
+SVC_USER="${SVC_USER:-${SUDO_USER:-$(id -un 2>/dev/null || id -u)}}"
 UNIT_DIR="${UNIT_DIR:-/etc/systemd/system}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 CLI_LINK="${CLI_LINK-/usr/local/bin/notifyhub}"
@@ -96,12 +99,11 @@ find_binary() {
   echo "$found"
 }
 
-ensure_user() {
-  id "$SVC_USER" >/dev/null 2>&1 && return
-  [[ ${NOTIFYHUB_INSTALL_NO_ROOT:-} == 1 ]] && return
-  local nologin; nologin="$(command -v nologin || echo /bin/false)"
-  log "creating system user $SVC_USER"
-  useradd --system --user-group --home-dir "$DATA" --no-create-home --shell "$nologin" "$SVC_USER"
+# Resolve the service user's primary group. The user must already exist.
+resolve_user() {
+  id "$SVC_USER" >/dev/null 2>&1 || die "user $SVC_USER does not exist"
+  SVC_GROUP="$(id -gn "$SVC_USER")"
+  log "service runs as $SVC_USER:$SVC_GROUP"
 }
 
 own() { [[ ${NOTIFYHUB_INSTALL_NO_ROOT:-} == 1 ]] || chown "$@"; }
@@ -109,9 +111,11 @@ own() { [[ ${NOTIFYHUB_INSTALL_NO_ROOT:-} == 1 ]] || chown "$@"; }
 ensure_dirs() {
   install -d -m 0755 "$PREFIX" "$ARCHIVE" "$BIN_DIR"
   install -d -m 0750 "$CONF_DIR"
-  own root:"$SVC_USER" "$CONF_DIR"
+  own root:"$SVC_GROUP" "$CONF_DIR"
+  [[ -f $CONF ]] && own root:"$SVC_GROUP" "$CONF"
   install -d -m 0700 "$DATA"
-  own "$SVC_USER":"$SVC_USER" "$DATA"
+  # Recursive, so an install that previously ran as another user is handed over.
+  own -R "$SVC_USER":"$SVC_GROUP" "$DATA"
 }
 
 new_secret() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
@@ -296,7 +300,7 @@ TRUST_PROXY=true
 # PAIR_TTL_MINUTES=10
 EOF
   chmod 0640 "$tmp"
-  own root:"$SVC_USER" "$tmp"
+  own root:"$SVC_GROUP" "$tmp"
   mv -f "$tmp" "$CONF"
 }
 
@@ -313,7 +317,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=$SVC_USER
-Group=$SVC_USER
+Group=$SVC_GROUP
 # Runs the symlink, not an archived binary, so upgrades are a link swap.
 ExecStart=$LINK -config $CONF serve
 Restart=on-failure
@@ -386,7 +390,7 @@ backup_state() {
   [[ -f $DATA/state.json ]] || return 0
   local dir="$DATA/backups"
   install -d -m 0700 "$dir"
-  own "$SVC_USER":"$SVC_USER" "$dir"
+  own "$SVC_USER":"$SVC_GROUP" "$dir"
   local dst; dst="$dir/state-$(date +%Y%m%d-%H%M%S)-before-$ver.json"
   cp -p "$DATA/state.json" "$dst"
   # keep the 10 newest backups
@@ -453,7 +457,7 @@ cmd_install() {
     log "installing $ver into $PREFIX"
   fi
 
-  ensure_user
+  resolve_user
   ensure_dirs
   write_config
   migrate_config
@@ -588,10 +592,7 @@ cmd_uninstall() {
   rmdir "$BIN_DIR" 2>/dev/null || true
   if (( purge )); then
     rm -rf "$PREFIX"
-    if id "$SVC_USER" >/dev/null 2>&1 && [[ ${NOTIFYHUB_INSTALL_NO_ROOT:-} != 1 ]]; then
-      userdel "$SVC_USER" || true
-    fi
-    log "removed $PREFIX and user $SVC_USER"
+    log "removed $PREFIX (no users are removed)"
   else
     log "removed service and binaries; kept $CONF_DIR and $DATA (use --purge to delete)"
   fi
