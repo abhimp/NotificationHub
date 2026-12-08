@@ -121,25 +121,27 @@ Then run `sudo systemctl restart notifyhub`.
 
 ### 7. Server: Cloudflare IP ranges, origin-pull CA, firewall
 
-Run this as part of the nginx setup in step 8: first with `--no-firewall`,
-then without it once nginx works.
+Run this as part of the web server setup in step 8. By default it only
+writes the files. Add `--apply-firewall` once the web server works, to load
+the firewall allowlist.
 
 ```bash
-sudo /opt/notifyhub/scripts/cloudflare-sync.sh
+sudo /opt/notifyhub/scripts/cloudflare-sync.sh                    # files only
+sudo /opt/notifyhub/scripts/cloudflare-sync.sh --apply-firewall   # also load the firewall allowlist
 ```
 
 This writes the following to `/opt/notifyhub/config/cloudflare/`:
 
 - `realip.conf`: nginx trusts `CF-Connecting-IP` only from Cloudflare's ranges.
 - `origin-pull-ca.pem`: the CA for Authenticated Origin Pulls.
-- `nftables.nft`: only Cloudflare may connect to ports 80 and 443. The script
-  loads it after checking it with `nft -c`.
+- `nftables.nft`: only Cloudflare may connect to ports 80 and 443. It's
+  loaded only with `--apply-firewall`, after a check with `nft -c`.
 
 To keep these current, run it weekly, for example from
 `/etc/cron.d/notifyhub-cloudflare`:
 
 ```
-17 4 * * 1  root  /opt/notifyhub/scripts/cloudflare-sync.sh --quiet
+17 4 * * 1  root  /opt/notifyhub/scripts/cloudflare-sync.sh --quiet --reload
 ```
 
 The firewall rules don't survive a reboot on their own. Add
@@ -173,7 +175,7 @@ Do this before step 7 loads the firewall, so you can still test directly.
    origin-pull CA):
 
    ```bash
-   sudo /opt/notifyhub/scripts/cloudflare-sync.sh --no-firewall
+   sudo /opt/notifyhub/scripts/cloudflare-sync.sh
    ```
 
 4. **Site file.**
@@ -218,7 +220,7 @@ Do this before step 7 loads the firewall, so you can still test directly.
 7. **Then load the firewall:**
 
    ```bash
-   sudo /opt/notifyhub/scripts/cloudflare-sync.sh
+   sudo /opt/notifyhub/scripts/cloudflare-sync.sh --apply-firewall
    ```
 
    Only ports 80 and 443 are restricted. SSH isn't affected.
@@ -244,7 +246,7 @@ Use `deploy/apache-notifyhub-cloudflare.conf` in place of the nginx file:
 
 ```bash
 sudo a2enmod ssl proxy proxy_http headers remoteip
-sudo /opt/notifyhub/scripts/cloudflare-sync.sh --no-firewall   # writes apache-remoteip.conf + origin-pull CA
+sudo /opt/notifyhub/scripts/cloudflare-sync.sh   # writes apache-remoteip.conf + origin-pull CA only
 # merge apache-notifyhub-cloudflare.conf into your <VirtualHost *:443>, set ServerName
 sudo apache2ctl configtest && sudo systemctl reload apache2
 ```
@@ -252,8 +254,8 @@ sudo apache2ctl configtest && sudo systemctl reload apache2
 The installer writes `/opt/notifyhub/config/apache-proxy.conf`, which the
 site includes for the `PROXY_SECRET` header. Apache has no built-in per-IP
 request limiting like nginx's `limit_req`, so the hub's own rate limits are
-the ones that apply. `cloudflare-sync.sh` reloads Apache (`apache2` or
-`httpd`) when the Cloudflare lists change.
+the ones that apply. With `--reload`, `cloudflare-sync.sh` reloads
+Apache (`apache2` or `httpd`) when the Cloudflare lists change.
 
 ### 9. Server: fail2ban
 

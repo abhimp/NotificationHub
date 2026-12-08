@@ -6,15 +6,20 @@
 #   $OUT/origin-pull-ca.pem   nginx: CA for Authenticated Origin Pulls
 #   $OUT/nftables.nft         firewall: only Cloudflare may connect to 80/443
 #
-# Files are replaced only after validation, and nginx / nftables are reloaded
-# only when something changed. Run it once during setup and then regularly
-# (Cloudflare's ranges change rarely), e.g. weekly from cron:
-#   17 4 * * 1  root  /opt/notifyhub/scripts/cloudflare-sync.sh --quiet
+# By default it only writes these files (after validating what it downloaded)
+# and changes nothing else on the system. Opt in to more:
+#   --reload          reload the running web server (nginx, apache2 or httpd)
+#                     when a file it uses changed
+#   --apply-firewall  load nftables.nft into the kernel firewall
+#
+# Cloudflare's ranges change rarely; to keep up, run it regularly, e.g. weekly
+# from cron:
+#   17 4 * * 1  root  /opt/notifyhub/scripts/cloudflare-sync.sh --quiet --reload
 set -euo pipefail
 
 OUT="${OUT:-/opt/notifyhub/config/cloudflare}"
-RELOAD=1
-FIREWALL=1
+RELOAD=0
+FIREWALL=0
 QUIET=0
 PORTS="80, 443"
 
@@ -24,20 +29,23 @@ URL_AOP_CA="https://developers.cloudflare.com/ssl/static/authenticated_origin_pu
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [--out DIR] [--no-reload] [--no-firewall] [--quiet]
+Usage: $(basename "$0") [--out DIR] [--reload] [--apply-firewall] [--quiet]
 
-  --out DIR       where to write the files (default $OUT)
-  --no-reload     write files only; don't test/reload nginx or load nftables
-  --no-firewall   don't load the nftables allowlist (the file is still written)
-  --quiet         print only changes and errors
+Writes the Cloudflare files to DIR and, by default, changes nothing else.
+
+  --out DIR          where to write the files (default $OUT)
+  --reload           test and reload the running nginx / Apache if a file it uses changed
+  --apply-firewall   load nftables.nft (only Cloudflare may reach ports $PORTS)
+  --quiet            print only changes and errors
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) OUT="$2"; shift 2 ;;
-    --no-reload) RELOAD=0; shift ;;
-    --no-firewall) FIREWALL=0; shift ;;
+    --reload) RELOAD=1; shift ;;
+    --apply-firewall) FIREWALL=1; shift ;;
+    --no-reload|--no-firewall) shift ;;   # old flags; these are now the default
     --quiet) QUIET=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage; exit 2 ;;
@@ -128,8 +136,6 @@ if (( ${#changed[@]} == 0 )); then
 fi
 note "updated: ${changed[*]} (${#V4[@]} IPv4, ${#V6[@]} IPv6 ranges) in $OUT"
 
-(( RELOAD )) || exit 0
-
 if [[ " ${changed[*]} " == *" nftables.nft "* ]] && (( FIREWALL )); then
   if command -v nft >/dev/null; then
     nft -c -f "$OUT/nftables.nft" || die "nftables rejected $OUT/nftables.nft; firewall left unchanged"
@@ -141,7 +147,9 @@ if [[ " ${changed[*]} " == *" nftables.nft "* ]] && (( FIREWALL )); then
 fi
 
 # Reload whichever web server is running (nginx, or Apache as apache2/httpd).
-if [[ " ${changed[*]} " =~ \ (realip\.conf|apache-remoteip\.conf|origin-pull-ca\.pem)\  ]]; then
+if [[ " ${changed[*]} " =~ \ (realip\.conf|apache-remoteip\.conf|origin-pull-ca\.pem)\  ]] && (( ! RELOAD )); then
+  note "reload your web server for it to use the updated files (or pass --reload)"
+elif [[ " ${changed[*]} " =~ \ (realip\.conf|apache-remoteip\.conf|origin-pull-ca\.pem)\  ]]; then
   reloaded=0
   if command -v systemctl >/dev/null; then
     if systemctl is-active --quiet nginx; then
