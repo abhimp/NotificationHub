@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -12,14 +13,16 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
+
+	"golang.org/x/term"
 
 	"notifyhub/internal/hub"
 	"notifyhub/web"
@@ -35,18 +38,19 @@ const defaultConfig = "/opt/notifyhub/config/notifyhub.env"
 const usage = `Usage: notifyhub [-config FILE] <command> [args]
 
 Server:
-  serve                       run the server (default)
-  version                     print the version
-  healthcheck                 exit 0 if the local server answers /api/health
+  serve                          run the server (default)
+  version                        print the version
+  healthcheck                    exit 0 if the local server answers /api/health
 
-Admin (talk to the running server with the admin key; run as root):
-  cert issue NAME [-out FILE] issue a client certificate (.p12) for a device (RECEIVER_AUTH=mtls)
-  device add NAME -cert FILE  register a device by its certificate PEM (e.g. issued by Cloudflare)
-  devices                     list devices
-  device revoke ID            revoke a device (its certificate or token stops working)
-  sender add NAME URL         create a one-time sender registration token
-  approve CODE [NAME]         approve a pairing code (RECEIVER_AUTH=token)
-  reset-admin                 rotate the admin key (devices keep working)
+Users (talk to the running server with the local admin key; run as root):
+  users                          list users
+  user add NAME [--admin]        create a user (asks for the password)
+  user passwd NAME               set a user's password (logs out their devices)
+  user del NAME                  delete a user and all their data
+  sender add USER NAME URL       one-time registration token for a sender of USER
+  reset-admin                    rotate the local admin key
+
+Passwords are read from the terminal, or from stdin when it isn't one.
 `
 
 func main() {
@@ -80,34 +84,12 @@ func main() {
 		err = healthcheck(cfg)
 	case "reset-admin":
 		err = resetAdmin(cfg)
-	case "cert":
-		err = certCmd(cfg, args)
-	case "devices":
-		err = listDevices(cfg)
-	case "device":
-		switch {
-		case len(args) >= 1 && args[0] == "add":
-			err = deviceAdd(cfg, args[1:])
-		case len(args) == 2 && args[0] == "revoke":
-			err = adminCall(cfg, "POST", "/api/admin/devices/"+args[1]+"/revoke", nil, nil)
-			if err == nil {
-				fmt.Println("revoked", args[1])
-			}
-		default:
-			err = errors.New("usage: notifyhub device add NAME -cert FILE | notifyhub device revoke ID")
-		}
+	case "users":
+		err = listUsers(cfg)
+	case "user":
+		err = userCmd(cfg, args)
 	case "sender":
 		err = senderCmd(cfg, args)
-	case "approve":
-		if len(args) < 1 {
-			err = errors.New("usage: notifyhub approve CODE [NAME]")
-			break
-		}
-		var out map[string]any
-		err = adminCall(cfg, "POST", "/api/admin/pair/approve", map[string]string{"code": args[0], "name": strings.Join(args[1:], " ")}, &out)
-		if err == nil {
-			fmt.Printf("approved %v (%v)\n", out["name"], out["deviceId"])
-		}
 	default:
 		flag.Usage()
 		os.Exit(2)
@@ -140,14 +122,7 @@ func serve(cfg *hub.Config) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("notifyhub %s listening on %s (sender auth %s, receiver auth %s, trust-proxy %v)",
-		version, cfg.Listen, cfg.SenderAuth, cfg.ReceiverAuth, cfg.TrustProxy)
-	if cfg.SenderAuth == "none" {
-		log.Printf("WARNING: SENDER_AUTH=none: anyone who can reach the hub can send notifications")
-	}
-	if cfg.ReceiverAuth == "none" {
-		log.Printf("WARNING: RECEIVER_AUTH=none: anyone who can reach the hub can manage it")
-	}
+	log.Printf("notifyhub %s listening on %s", version, cfg.Listen)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -195,25 +170,14 @@ func resetAdmin(cfg *hub.Config) error {
 	if cfg.AdminKey != "" {
 		return errors.New("ADMIN_KEY is set in the config; change it there instead")
 	}
-	key, err := hub.ResetAdminKey(cfg.DataDir)
-	if err != nil {
+	if _, err := hub.ResetAdminKey(cfg.DataDir); err != nil {
 		return err
 	}
-	// When run as root, keep the files owned like the data dir.
-	if os.Geteuid() == 0 {
-		if st, err := os.Stat(cfg.DataDir); err == nil {
-			if sys, ok := st.Sys().(*syscall.Stat_t); ok {
-				for _, f := range []string{"admin-key.txt", "admin-key.sha256"} {
-					os.Chown(filepath.Join(cfg.DataDir, f), int(sys.Uid), int(sys.Gid))
-				}
-			}
-		}
-	}
-	fmt.Printf("New admin key written to %s\n%s\n", filepath.Join(cfg.DataDir, "admin-key.txt"), key)
+	fmt.Println("New local admin key written to", filepath.Join(cfg.DataDir, "admin-key.txt"))
 	return nil
 }
 
-// adminCall calls the local server's admin API with the admin key.
+// adminCall calls the local server's API with the local admin key.
 func adminCall(cfg *hub.Config, method, path string, in, out any) error {
 	key := cfg.AdminKey
 	if key == "" {
@@ -247,7 +211,7 @@ func adminCall(cfg *hub.Config, method, path string, in, out any) error {
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
-			return fmt.Errorf("%s: %s", resp.Status, e.Error)
+			return errors.New(e.Error)
 		}
 		return fmt.Errorf("%s", resp.Status)
 	}
@@ -257,146 +221,108 @@ func adminCall(cfg *hub.Config, method, path string, in, out any) error {
 	return nil
 }
 
-var unsafeFileChars = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
-
-func certCmd(cfg *hub.Config, args []string) error {
-	if len(args) == 0 || args[0] != "issue" {
-		return errors.New("usage: notifyhub cert issue NAME [-out FILE]")
+// readPassword asks twice on a terminal, or reads one line from stdin.
+func readPassword() (string, error) {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil && line == "" {
+			return "", errors.New("no password on stdin")
+		}
+		return strings.TrimRight(line, "\r\n"), nil
 	}
-	fs := flag.NewFlagSet("cert issue", flag.ContinueOnError)
-	outPath := fs.String("out", "", "where to write the .p12 (default ./<NAME>.p12)")
-	name, err := parseNameAndFlags(fs, args[1:])
+	fmt.Fprint(os.Stderr, "Password: ")
+	p1, err := term.ReadPassword(fd)
+	fmt.Fprintln(os.Stderr)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if name == "" {
-		return errors.New("usage: notifyhub cert issue NAME [-out FILE]")
+	fmt.Fprint(os.Stderr, "Repeat password: ")
+	p2, err := term.ReadPassword(fd)
+	fmt.Fprintln(os.Stderr)
+	if err != nil {
+		return "", err
 	}
-	if *outPath == "" {
-		*outPath = strings.Trim(unsafeFileChars.ReplaceAllString(name, "-"), "-") + ".p12"
+	if string(p1) != string(p2) {
+		return "", errors.New("passwords don't match")
 	}
-	if _, err := os.Stat(*outPath); err == nil {
-		return fmt.Errorf("%s already exists", *outPath)
-	}
-	var out struct {
-		DeviceID    string    `json:"deviceId"`
-		Name        string    `json:"name"`
-		Fingerprint string    `json:"fingerprint"`
-		NotAfter    time.Time `json:"notAfter"`
-		Password    string    `json:"password"`
-		P12         []byte    `json:"p12"`
-	}
-	if err := adminCall(cfg, "POST", "/api/admin/certs", map[string]string{"name": name}, &out); err != nil {
-		return err
-	}
-	if err := os.WriteFile(*outPath, out.P12, 0o600); err != nil {
-		return err
-	}
-	fmt.Printf(`Issued a client certificate for %q (device %s)
-  File:        %s
-  Password:    %s
-  Expires:     %s
-  Fingerprint: %s
+	return string(p1), nil
+}
 
-Copy the file to the device (AirDrop, email to yourself, USB) and install it:
-  iPhone/iPad: open the file, then Settings > Profile Downloaded > Install.
-  Android:     Settings > Security > Encryption & credentials > Install a certificate > VPN & app user certificate.
-  Desktop:     import it into the OS/browser certificate store.
-Then delete the file; the password is not stored anywhere.
-`, out.Name, out.DeviceID, *outPath, out.Password, out.NotAfter.Format("2006-01-02"), out.Fingerprint)
+func userCmd(cfg *hub.Config, args []string) error {
+	if len(args) < 2 {
+		return errors.New("usage: notifyhub user add NAME [--admin] | user passwd NAME | user del NAME")
+	}
+	sub, name := args[0], args[1]
+	switch sub {
+	case "add":
+		role := "user"
+		for _, a := range args[2:] {
+			if a == "--admin" || a == "-admin" {
+				role = "admin"
+			} else {
+				return fmt.Errorf("unknown option %s", a)
+			}
+		}
+		pw, err := readPassword()
+		if err != nil {
+			return err
+		}
+		if err := adminCall(cfg, "POST", "/api/users", map[string]string{"username": name, "password": pw, "role": role}, nil); err != nil {
+			return err
+		}
+		fmt.Printf("created %s (%s)\n", strings.ToLower(name), role)
+	case "passwd":
+		pw, err := readPassword()
+		if err != nil {
+			return err
+		}
+		if err := adminCall(cfg, "POST", "/api/users/"+url.PathEscape(name)+"/password", map[string]string{"password": pw}, nil); err != nil {
+			return err
+		}
+		fmt.Printf("password changed for %s; their devices were logged out\n", name)
+	case "del":
+		if err := adminCall(cfg, "DELETE", "/api/users/"+url.PathEscape(name), nil, nil); err != nil {
+			return err
+		}
+		fmt.Printf("deleted %s\n", name)
+	default:
+		return fmt.Errorf("unknown user command %q", sub)
+	}
 	return nil
 }
 
-// parseNameAndFlags parses flags that may come before or after the
-// (possibly multi-word) name.
-func parseNameAndFlags(fs *flag.FlagSet, args []string) (string, error) {
-	var names []string
-	for len(args) > 0 {
-		if err := fs.Parse(args); err != nil {
-			return "", err
-		}
-		if fs.NArg() == 0 {
-			break
-		}
-		names = append(names, fs.Arg(0))
-		args = fs.Args()[1:]
-	}
-	return strings.Join(names, " "), nil
-}
-
-func deviceAdd(cfg *hub.Config, args []string) error {
-	fs := flag.NewFlagSet("device add", flag.ContinueOnError)
-	certPath := fs.String("cert", "", "PEM file with the device's client certificate (public part only)")
-	name, err := parseNameAndFlags(fs, args)
-	if err != nil {
-		return err
-	}
-	if name == "" || *certPath == "" {
-		return errors.New("usage: notifyhub device add NAME -cert FILE")
-	}
-	pemText, err := os.ReadFile(*certPath)
-	if err != nil {
-		return err
-	}
-	if bytes.Contains(pemText, []byte("PRIVATE KEY")) {
-		return fmt.Errorf("%s contains a private key; pass a file with only the certificate", *certPath)
-	}
+func listUsers(cfg *hub.Config) error {
 	var out struct {
-		DeviceID string    `json:"deviceId"`
-		Name     string    `json:"name"`
-		SHA256   string    `json:"sha256"`
-		NotAfter time.Time `json:"notAfter"`
+		Users []struct {
+			Name     string `json:"name"`
+			Role     string `json:"role"`
+			Sessions int    `json:"sessions"`
+			Senders  int    `json:"senders"`
+		} `json:"users"`
 	}
-	if err := adminCall(cfg, "POST", "/api/admin/devices", map[string]string{"name": name, "cert": string(pemText)}, &out); err != nil {
-		return err
-	}
-	fmt.Printf("Added device %q (%s)\n  SHA-256:  %s\n  Expires:  %s\n", out.Name, out.DeviceID, out.SHA256, out.NotAfter.Format("2006-01-02"))
-	return nil
-}
-
-func listDevices(cfg *hub.Config) error {
-	var out struct {
-		Devices []struct {
-			ID            string    `json:"id"`
-			Name          string    `json:"name"`
-			Revoked       bool      `json:"revoked"`
-			Subscriptions int       `json:"subscriptions"`
-			LastSeen      time.Time `json:"lastSeen"`
-			CertNotAfter  time.Time `json:"certNotAfter"`
-		} `json:"devices"`
-	}
-	if err := adminCall(cfg, "GET", "/api/admin/devices", nil, &out); err != nil {
+	if err := adminCall(cfg, "GET", "/api/users", nil, &out); err != nil {
 		return err
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tSUBS\tLAST SEEN\tCERT EXPIRES")
-	day := func(t time.Time) string {
-		if t.IsZero() {
-			return "-"
-		}
-		return t.Local().Format("2006-01-02")
-	}
-	for _, d := range out.Devices {
-		state := "active"
-		if d.Revoked {
-			state = "revoked"
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\n", d.ID, d.Name, state, d.Subscriptions, day(d.LastSeen), day(d.CertNotAfter))
+	fmt.Fprintln(tw, "USER\tROLE\tDEVICES\tSENDERS")
+	for _, u := range out.Users {
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\n", u.Name, u.Role, u.Sessions, u.Senders)
 	}
 	return tw.Flush()
 }
 
 func senderCmd(cfg *hub.Config, args []string) error {
-	if len(args) != 3 || args[0] != "add" {
-		return errors.New("usage: notifyhub sender add NAME URL")
+	if len(args) != 4 || args[0] != "add" {
+		return errors.New("usage: notifyhub sender add USER NAME URL")
 	}
 	var out struct {
 		Token     string    `json:"token"`
 		Name      string    `json:"name"`
-		URL       string    `json:"url"`
 		ExpiresAt time.Time `json:"expiresAt"`
 	}
-	if err := adminCall(cfg, "POST", "/api/admin/senders", map[string]string{"name": args[1], "url": args[2]}, &out); err != nil {
+	path := "/api/senders?user=" + url.QueryEscape(args[1])
+	if err := adminCall(cfg, "POST", path, map[string]string{"name": args[2], "url": args[3]}, &out); err != nil {
 		return err
 	}
 	fmt.Printf(`One-time registration token for %q (expires %s):

@@ -14,23 +14,35 @@ import (
 	"time"
 )
 
-type Device struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	TokenHash string `json:"tokenHash,omitempty"`
-	// Client-certificate fingerprint (RECEIVER_AUTH=mtls).
-	CertFingerprint string    `json:"certFingerprint,omitempty"` // SHA-1, as nginx reports it
-	CertSHA256      string    `json:"certSha256,omitempty"`      // SHA-256, as Cloudflare reports it
-	CertNotAfter    time.Time `json:"certNotAfter,omitempty"`
-	UserAgent       string    `json:"userAgent,omitempty"`
-	CreatedAt       time.Time `json:"createdAt"`
-	LastSeen        time.Time `json:"lastSeen,omitempty"`
-	Revoked         bool      `json:"revoked"`
+// Roles.
+const (
+	RoleUser  = "user"
+	RoleAdmin = "admin"
+)
+
+type User struct {
+	Name         string    `json:"name"`
+	Role         string    `json:"role"`
+	PasswordHash string    `json:"passwordHash"` // bcrypt
+	CreatedAt    time.Time `json:"createdAt"`
 }
 
+// Session is one logged-in device of a user.
+type Session struct {
+	ID        string    `json:"id"`
+	User      string    `json:"user"`
+	Name      string    `json:"name"`
+	TokenHash string    `json:"tokenHash"`
+	UserAgent string    `json:"userAgent,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+	LastSeen  time.Time `json:"lastSeen,omitempty"`
+}
+
+// Subscription is a Web Push subscription of one session.
 type Subscription struct {
 	ID        string    `json:"id"`
-	DeviceID  string    `json:"deviceId"`
+	User      string    `json:"user"`
+	SessionID string    `json:"sessionId"`
 	Endpoint  string    `json:"endpoint"`
 	P256dh    string    `json:"p256dh"`
 	Auth      string    `json:"auth"`
@@ -39,6 +51,7 @@ type Subscription struct {
 
 type Sender struct {
 	ID        string    `json:"id"`
+	User      string    `json:"user"`
 	Name      string    `json:"name"`
 	URL       string    `json:"url"`
 	KeyHash   string    `json:"keyHash"`
@@ -51,6 +64,7 @@ type Sender struct {
 // PendingSender is a one-time registration token waiting to be exchanged.
 type PendingSender struct {
 	ID        string    `json:"id"`
+	User      string    `json:"user"`
 	Name      string    `json:"name"`
 	URL       string    `json:"url"`
 	TokenHash string    `json:"tokenHash"`
@@ -60,6 +74,7 @@ type PendingSender struct {
 
 type Message struct {
 	ID         string    `json:"id"`
+	User       string    `json:"user"`
 	SenderID   string    `json:"senderId"`
 	SenderName string    `json:"senderName"`
 	Title      string    `json:"title,omitempty"`
@@ -79,7 +94,8 @@ type VAPIDKeys struct {
 type State struct {
 	Version        int              `json:"version"`
 	VAPID          VAPIDKeys        `json:"vapid"`
-	Devices        []*Device        `json:"devices"`
+	Users          []*User          `json:"users"`
+	Sessions       []*Session       `json:"sessions"`
 	Subscriptions  []*Subscription  `json:"subscriptions"`
 	Senders        []*Sender        `json:"senders"`
 	PendingSenders []*PendingSender `json:"pendingSenders"`
@@ -97,7 +113,7 @@ func OpenStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	st := &Store{path: filepath.Join(dir, "state.json"), s: &State{Version: 1}}
+	st := &Store{path: filepath.Join(dir, "state.json"), s: &State{Version: 2}}
 	b, err := os.ReadFile(st.path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -107,6 +123,13 @@ func OpenStore(dir string) (*Store, error) {
 		if err := json.Unmarshal(b, st.s); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", st.path, err)
 		}
+	}
+	if st.s.Version < 2 {
+		// Before v2 there were no users: devices and their push
+		// subscriptions can't be carried over. Senders, pending tokens and
+		// history are kept and given to the first user created.
+		st.s.Subscriptions = nil
+		st.s.Version = 2
 	}
 	return st, nil
 }
@@ -184,19 +207,6 @@ func randBytes(n int) []byte {
 func NewSecret() string { return base64.RawURLEncoding.EncodeToString(randBytes(32)) }
 
 func newID() string { return hex.EncodeToString(randBytes(8)) }
-
-// Pairing codes avoid look-alike characters. 256 is a multiple of 32, so
-// the modulo below is unbiased.
-const codeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-
-func newCode() string {
-	b := randBytes(6)
-	out := make([]byte, 6)
-	for i := range b {
-		out[i] = codeAlphabet[int(b[i])%len(codeAlphabet)]
-	}
-	return string(out)
-}
 
 func HashSecret(s string) string {
 	h := sha256.Sum256([]byte(s))

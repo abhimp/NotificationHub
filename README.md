@@ -1,123 +1,63 @@
 # Notify Hub
 
 A self-hosted notification hub. Any service can `POST` a message to it, and it
-delivers the message as a native push notification to your phone and desktop
-through the open Web Push standard. You don't need a native app or a
+delivers the message as a native push notification to phones and desktops
+through the open Web Push standard. It works on Android, and on iPhone/iPad
+(iOS 16.4+) from the Home Screen app. You don't need a native app or a
 third-party notification service: the client is an installable web app (PWA).
 
 The server is a single Go binary with the PWA embedded. It listens on loopback
-behind nginx, keeps its state in one JSON file and is managed by systemd.
+behind a web server (Apache or nginx), keeps its state in one JSON file and
+runs under systemd.
 
 ```
- senders ── bearer key ──▶ ┐
-                           ├─ nginx :443 ─▶ notifyhub (127.0.0.1:8080) ── Web Push ──▶ Apple / Google / Mozilla ──▶ devices
- your devices ─ client cert ▶ ┘
+ senders ── bearer key ───────┐
+                              ├─ web server :443 ─▶ notifyhub (127.0.0.1:7865) ── Web Push ──▶ Apple / Google / Mozilla ──▶ devices
+ people ── username/password ─┘
 ```
 
-## Security model
+## Users and senders
 
-One domain and one port serve both kinds of client. nginx asks every client for
-a certificate but requires one only outside the sender endpoints.
+- **Users** log in to the app with a username and password. Each user has their
+  own senders, devices and notifications, isolated from other users.
+- **Roles:** `user` (the default) or `admin`. Admins create and delete users,
+  set users' passwords, and can view and manage any user's senders, devices and
+  notifications (the "Viewing" selector in the app). Everyone can change their
+  own password.
+- **Devices:** each login is a device. Turning on notifications in the app
+  subscribes that device. A password change logs out the user's other devices;
+  an admin setting a user's password logs out all of that user's devices.
+- **Senders** belong to a user. A user creates a one-time registration token in
+  the app (Senders tab); the service exchanges it for a **bearer sender key**
+  and uses that key on `POST /api/notify`. Notifications go only to that user's
+  devices. A sender's links may only point at its own origin.
 
-| Who | Paths | How they authenticate |
-|---|---|---|
-| **Senders** (scripts, CI, services) | `POST /api/notify`, `POST /api/register` | Bearer **sender key** (`SENDER_AUTH=key`), checked by the hub. A one-time registration token is exchanged for the key. |
-| **Receivers** (your phone and PC) | everything else: the app, the service worker, the admin API | **Client certificate (mTLS)** (`RECEIVER_AUTH=mtls`). nginx verifies it against the hub's private CA and returns 403 without one. The hub maps the certificate's fingerprint to a device, so revoking a device takes effect immediately. |
-| **You, on the server** | the local API | The admin key in `data/admin-key.txt`, used by the `notifyhub` CLI |
+Passwords are stored as bcrypt hashes; login tokens and sender keys as SHA-256
+hashes. Rate limits: login attempts per IP and per username (10/min),
+`/api/notify` per IP (60/min), all notifications together (120/min), and the
+app's API per IP (300/min).
 
-nginx sends a `PROXY_SECRET` header with every request. Without it, the hub
-ignores the certificate headers, so other processes on the server can't forge
-them.
+## Install / update
 
-Rejections happen in layers, cheapest first:
-
-1. **nftables** (optional, `deploy/nftables-notifyhub.nft`): a per-IP limit on
-   new connections, enforced in the kernel.
-2. **fail2ban** (`deploy/fail2ban/`): bans IPs that keep getting 400, 401, 403
-   or 429 responses.
-3. **nginx**: rejects clients without a certificate, limits connections and
-   requests per IP, caps body size and times out slow clients.
-4. **The hub**:
-   - per-IP limits on `/api/notify` (default 60/min) and on the API (300/min);
-   - a hub-wide cap on notifications (120/min), so many IPs together can't
-     flood your devices;
-   - bad keys are rejected without touching the disk or sending any push.
-
-Two more measures:
-- Use a wildcard TLS certificate (`*.example.com`). Every Let's Encrypt
-  certificate appears in public Certificate Transparency logs, which scanners
-  watch for new hostnames. A wildcard keeps the hub's hostname out of them.
-- Pick an unguessable subdomain.
-
-**Behind Cloudflare** (`RECEIVER_AUTH=cloudflare`): Cloudflare's proxy
-absorbs floods and hides the server's IP. It checks the client certificates
-itself, using Cloudflare-issued certificates on the Free plan, and the hub
-recognises devices by the fingerprint a Cloudflare transform rule forwards.
-Setup and trade-offs: [deploy/cloudflare.md](deploy/cloudflare.md).
-
-Fallbacks: `RECEIVER_AUTH=token` uses pairing codes and device tokens instead
-of certificates, and `none` turns the check off (as does `SENDER_AUTH=none`).
-
-## Quick start
-
-On the server:
+From a clone of this repo on the server (needs git, make and Go 1.22+):
 
 ```bash
-make build                         # dist/notifyhub-<version>-linux-{amd64,arm64}
-./build-install.sh                 # builds and installs to /opt/notifyhub, starts the service
+git checkout v0.2.0          # or the tag you want
+./build-install.sh           # builds, then installs or updates; listens on 127.0.0.1:7865
 ```
 
-1. Edit `/opt/notifyhub/config/notifyhub.env`: set `VAPID_SUBJECT` to your
-   contact address, then run `sudo systemctl restart notifyhub`.
-2. Set up nginx:
+Create the first admin, then log in to the app with it:
 
-   ```bash
-   sudo cp deploy/nginx-notifyhub.conf /etc/nginx/sites-available/notifyhub
-   # edit server_name and the certificate paths
-   sudo ln -s /etc/nginx/sites-available/notifyhub /etc/nginx/sites-enabled/
-   sudo nginx -t && sudo systemctl reload nginx
-   ```
+```bash
+sudo /opt/notifyhub/bin/notifyhub user add yourname --admin     # asks for the password
+```
 
-3. Set up fail2ban, and optionally nftables:
+Put your web server in front of `127.0.0.1:7865` (examples in `deploy/`;
+behind Cloudflare see [deploy/cloudflare.md](deploy/cloudflare.md)), open the
+site on your phone, add it to the Home Screen (needed on iPhone), log in and
+tap **Devices → Enable notifications**.
 
-   ```bash
-   sudo cp deploy/fail2ban/filter.d/notifyhub.conf /etc/fail2ban/filter.d/
-   sudo cp deploy/fail2ban/jail.d/notifyhub.local  /etc/fail2ban/jail.d/
-   sudo fail2ban-client reload
-   sudo nft -c -f deploy/nftables-notifyhub.nft && sudo nft -f deploy/nftables-notifyhub.nft
-   ```
-
-4. Issue a certificate for your phone:
-
-   ```bash
-   sudo /opt/notifyhub/bin/notifyhub cert issue "My iPhone"   # writes My-iPhone.p12 and prints its password
-   ```
-
-   Send the file to the phone (AirDrop, or email it to yourself), install it,
-   then delete the file. On iPhone: open the file, then **Settings → Profile
-   Downloaded → Install**. On Android: **Settings → Security → Install a
-   certificate → VPN & app user certificate**.
-5. On the phone, open `https://notify.example.com` and add it to the Home
-   Screen. On iPhone, Web Push works only from the Home Screen app (iOS 16.4
-   or later). Open it from there and tap **Device → Enable notifications**.
-6. Add a sender, either in the app under **Senders → Add sender** or with
-   `sudo /opt/notifyhub/bin/notifyhub sender add CI https://ci.example.com`. The service exchanges
-   the one-time token for its key, then sends:
-
-   ```bash
-   curl -X POST https://notify.example.com/api/register \
-     -H 'content-type: application/json' -d '{"token":"<oneTimeToken>"}'
-   # → {"senderId":"…","name":"CI","key":"<senderKey>"}
-
-   curl -X POST https://notify.example.com/api/notify \
-     -H 'authorization: Bearer <senderKey>' -H 'content-type: application/json' \
-     -d '{"title":"Build","body":"v1.2 finished","url":"https://ci.example.com/runs/42"}'
-   ```
-
-More devices: **Device → Add a device** in the app issues and downloads a
-`.p12`, or run `sudo /opt/notifyhub/bin/notifyhub cert issue NAME` again.
-
-## Installation layout
+### What the installer writes
 
 The installer writes only under `/opt/notifyhub`, plus the systemd unit.
 
@@ -127,126 +67,112 @@ The installer writes only under `/opt/notifyhub`, plus the systemd unit.
 ├── bin/notifyhub                 symlink to the active version
 ├── config/
 │   ├── notifyhub.env             settings (0600, created once)
-│   ├── apache-proxy.conf         Apache include with PROXY_SECRET (regenerated)
-│   └── nginx-proxy.conf          nginx include with PROXY_SECRET (regenerated)
-├── data/                         state.json, admin key, client CA
+│   ├── apache-proxy.conf         Apache include (client IP header)
+│   └── nginx-proxy.conf          nginx include (proxy headers)
+├── data/                         state.json, local admin key
 └── scripts/cloudflare-sync.sh
 /etc/systemd/system/notifyhub.service
 ```
 
-The unit runs `/opt/notifyhub/bin/notifyhub -config /opt/notifyhub/config/notifyhub.env serve`.
-That path is the **symlink**, so an update is a link swap plus a restart.
+The unit runs `/opt/notifyhub/bin/notifyhub -config /opt/notifyhub/config/notifyhub.env serve`
+(the symlink), so an update is a link swap plus a restart. The installer runs
+`systemctl daemon-reload` and `systemctl restart notifyhub` and checks the hub
+answers. It doesn't enable the service at boot; run
+`sudo systemctl enable notifyhub` if you want that.
 
-## Install / update
-
-From the repo on the server:
-
-```bash
-./build-install.sh                 # build this checkout, then install or update (LISTEN 127.0.0.1:7865)
-sudo deploy/install.sh [--listen HOST:PORT] [BINARY]   # install an already-built binary
-```
-
-`install.sh` archives the binary, creates the config if it doesn't exist,
-regenerates the proxy includes, switches the symlink, writes the unit, runs
-`systemctl daemon-reload` and `systemctl restart notifyhub`, and checks that
-the hub answers. It doesn't enable the service at boot; run
-`sudo systemctl enable notifyhub` yourself if you want that.
-
-To switch back to an older version:
+Switch back to an older version:
 
 ```bash
 sudo ln -sfn /opt/notifyhub/archive/notifyhub-<version> /opt/notifyhub/bin/notifyhub
 sudo systemctl restart notifyhub
 ```
 
-`deploy/purge.sh` removes everything that installers before v0.1.6 created:
-the service and unit, `/usr/local/bin/notifyhub`, the `notifyhub` user and
-group, the nftables tables and `/opt/notifyhub`.
+`deploy/purge.sh` removes everything that installers before v0.1.6 created.
 
-`make package` builds `dist/notifyhub-<version>-linux-<arch>.tar.gz`. It
-contains the binary, `install.sh`, the nginx, fail2ban and nftables files, and
-this README.
+The version comes from git tags starting with `v` (`v0.2.0` builds `0.2.0`).
+Commits after a tag build as e.g. `0.2.0-3-gabc1234`, uncommitted changes add
+`-dirty`.
 
-The version comes from git tags. Release with `git tag -a v0.2.0 -m v0.2.0`
-followed by `make package`. A build from commits after the last tag is
-versioned like `0.1.0-3-gabc1234`, and uncommitted changes add `-dirty`.
+## CLI (on the server)
 
-## CLI
+The CLI talks to the running hub with a local admin key in
+`/opt/notifyhub/data/admin-key.txt`, so run it with `sudo`.
 
 ```
-notifyhub serve | version | healthcheck
-sudo /opt/notifyhub/bin/notifyhub cert issue NAME [-out FILE]   # client certificate for a device (.p12 + password; mtls)
-sudo /opt/notifyhub/bin/notifyhub device add NAME -cert FILE    # register a device by certificate PEM (cloudflare)
-sudo /opt/notifyhub/bin/notifyhub devices                       # list devices and certificate expiry
-sudo /opt/notifyhub/bin/notifyhub device revoke ID              # its certificate stops working immediately
-sudo /opt/notifyhub/bin/notifyhub sender add NAME URL           # one-time sender registration token
-sudo /opt/notifyhub/bin/notifyhub reset-admin                   # rotate the admin key; devices keep working
-sudo /opt/notifyhub/bin/notifyhub approve CODE [NAME]           # pairing (RECEIVER_AUTH=token only)
+sudo /opt/notifyhub/bin/notifyhub users                      # list users
+sudo /opt/notifyhub/bin/notifyhub user add NAME [--admin]    # asks for the password
+sudo /opt/notifyhub/bin/notifyhub user passwd NAME           # logs out their devices
+sudo /opt/notifyhub/bin/notifyhub user del NAME              # deletes their senders, devices and notifications too
+sudo /opt/notifyhub/bin/notifyhub sender add USER NAME URL   # one-time sender registration token
+sudo /opt/notifyhub/bin/notifyhub reset-admin                # rotate the local admin key
+/opt/notifyhub/bin/notifyhub version | healthcheck
 ```
 
-The admin commands talk to the running server with the admin key. The CLI
-reads `/opt/notifyhub/config/notifyhub.env` unless `-config` or
-`NOTIFYHUB_CONFIG` says otherwise.
+Passwords are read from the terminal, or from stdin when piped. Usernames:
+1–32 characters from `a-z 0-9 . _ -`. Passwords: 8–72 bytes.
 
-Certificates last 2 years (`CERT_DAYS`). Before one expires, issue a new
-certificate for the device and revoke the old one. An expired or revoked
-certificate gets 400 or 403 from nginx or the hub.
+## Sending a notification
+
+```bash
+# once: exchange the one-time token from the app for a sender key
+curl -X POST https://notify.example.com/api/register \
+  -H 'content-type: application/json' -d '{"token":"<oneTimeToken>"}'
+# → {"senderId":"…","name":"CI","key":"<senderKey>"}
+
+curl -X POST https://notify.example.com/api/notify \
+  -H 'authorization: Bearer <senderKey>' -H 'content-type: application/json' \
+  -d '{"title":"Build","body":"v1.2 finished","url":"https://ci.example.com/runs/42"}'
+# → {"id":"…","sent":2,"delivered":2}
+```
+
+`body` is required (truncated to 500 characters); `title` is optional (100);
+`url` is used only if it's on the sender's own origin. `scripts/notify.sh`
+wraps this: `NOTIFYHUB_URL=https://notify.example.com NOTIFYHUB_KEY=<key> scripts/notify.sh "Deploy done" "Prod"`.
 
 ## Configuration
 
-`/opt/notifyhub/config/notifyhub.env` holds `KEY=VALUE` lines. Real
-environment variables take precedence.
+`/opt/notifyhub/config/notifyhub.env` holds `KEY=VALUE` lines; real
+environment variables take precedence. Unknown keys are ignored.
 
 | Key | Default | Purpose |
 |---|---|---|
-| `LISTEN` | `127.0.0.1:8080` | Bind address; nginx proxies to it |
-| `DATA_DIR` | `./data` (installer sets `/opt/notifyhub/data`) | State, keys, client CA |
-| `SENDER_AUTH` | `key` | `key` or `none` |
-| `RECEIVER_AUTH` | `mtls` | `mtls`, `cloudflare`, `token` or `none` |
-| `PROXY_SECRET` | — (installer generates it) | Shared with nginx; required for `mtls` and `cloudflare` |
-| `CF_EDGE_SECRET` | — (installer generates it) | Sent by your Cloudflare transform rule; required for `cloudflare` |
-| `CERT_DAYS` | `730` | Lifetime of issued client certificates |
+| `LISTEN` | `127.0.0.1:7865` | Bind address; the web server proxies to it |
+| `DATA_DIR` | `./data` (installer: `/opt/notifyhub/data`) | State and the local admin key |
 | `VAPID_SUBJECT` | `mailto:admin@localhost` | Contact sent to push services |
-| `TRUST_PROXY` | `true` | Rate-limit by `X-Real-IP` / `X-Forwarded-For` |
+| `TRUST_PROXY` | `true` | Rate-limit by `X-Real-IP` / `X-Forwarded-For` from the web server |
+| `LOGIN_RATE_PER_IP` | `10` | Login attempts per minute, per IP and per username |
 | `NOTIFY_RATE_PER_IP` | `60` | `/api/notify` requests per IP per minute |
 | `NOTIFY_RATE_GLOBAL` | `120` | Notifications per minute, all senders combined |
-| `API_RATE_PER_IP` | `300` | App/admin API requests per IP per minute |
+| `API_RATE_PER_IP` | `300` | App API requests per IP per minute |
 | `TOKEN_TTL_MINUTES` | `15` | Sender registration-token lifetime |
-| `HISTORY_MAX` | `500` | Inbox size |
-| `ADMIN_KEY` | — | Supply the admin key instead of `admin-key.txt` |
-| `AUTO_PAIR`, `PAIR_TTL_MINUTES` | `false`, `10` | `RECEIVER_AUTH=token` only |
+| `HISTORY_MAX` | `500` | Inbox size per user |
+| `ADMIN_KEY` | — | Supply the local admin key instead of `admin-key.txt` |
 
 ## API
 
-| Method | Path | Auth | Notes |
+| Method | Path | Who | Notes |
 |---|---|---|---|
-| POST | `/api/notify` | `Bearer <senderKey>` | `{title?, body, url?}`; `url` must share the sender's origin |
-| POST | `/api/register` | one-time token in body | `{token}` → `{senderId, name, key}` (10/min per IP) |
-| GET | `/api/health` | receiver | `{ok, version}` |
-| GET | `/api/vapid` | receiver | VAPID public key |
-| GET | `/api/admin/me` | receiver | current device, auth modes |
-| POST | `/api/admin/subscribe` | receiver | `{subscription}` |
-| POST | `/api/admin/certs` | receiver | `{name}` → new device + `.p12` (base64) and password, returned once (`mtls`) |
-| POST | `/api/admin/devices` | receiver | `{name, cert}` (PEM) → register a device by certificate (`cloudflare`, `mtls`) |
-| GET/POST | `/api/admin/senders` | receiver | list; create one-time token `{name, url}` |
-| POST | `/api/admin/senders/{id}/revoke` | receiver | |
-| DELETE | `/api/admin/senders/{id}` | receiver | |
-| DELETE | `/api/admin/pending/{id}` | receiver | cancel an unused registration token |
-| GET | `/api/admin/devices` | receiver | devices (and pairing requests in token mode) |
-| POST | `/api/admin/devices/{id}/revoke` | receiver | |
-| DELETE | `/api/admin/devices/{id}` | receiver | |
-| GET/DELETE | `/api/admin/history` | receiver | |
-| POST | `/api/admin/test` | receiver | test push to all subscriptions |
-| POST | `/api/pair/request`, `/api/pair/status` | none | `RECEIVER_AUTH=token` only |
-| POST | `/api/admin/pair/approve`, DELETE `/api/admin/pair/{id}` | receiver | `RECEIVER_AUTH=token` only |
+| POST | `/api/notify` | sender key | `{title?, body, url?}` |
+| POST | `/api/register` | one-time token | `{token}` → `{senderId, name, key}` |
+| POST | `/api/login` | — | `{username, password, device?}` → `{token, user, role}` |
+| GET | `/api/health`, `/api/vapid` | — | |
+| POST | `/api/logout` | user | ends this device's login |
+| GET | `/api/me` | user | |
+| POST | `/api/me/password` | user | `{current, new}`; logs out your other devices |
+| POST | `/api/subscribe` | user | `{subscription}` from the browser |
+| GET | `/api/sessions` | user | logged-in devices |
+| DELETE | `/api/sessions/{id}` | user | log a device out |
+| GET / POST | `/api/senders` | user | list; create a one-time token `{name, url}` |
+| POST | `/api/senders/{id}/revoke` | user | |
+| DELETE | `/api/senders/{id}`, `/api/pending/{id}` | user | |
+| GET / DELETE | `/api/history` | user | |
+| POST | `/api/test` | user | test push to the user's devices |
+| GET / POST | `/api/users` | admin | list; create `{username, password, role}` |
+| DELETE | `/api/users/{name}` | admin | the last admin can't be deleted |
+| POST | `/api/users/{name}/password` | admin | `{password}`; logs out that user's devices |
 
-"Receiver" means a client certificate (checked by nginx, or by Cloudflare in
-`cloudflare` mode), or the admin key locally.
-`body` is truncated to 500 characters and `title` to 100. Subscriptions that
-the push service reports as gone (404 or 410) are removed automatically.
-
-`scripts/notify.sh` is a small curl wrapper:
-`NOTIFYHUB_URL=https://notify.example.com NOTIFYHUB_KEY=<senderKey> scripts/notify.sh "Deploy done" "Prod"`.
+User endpoints take `?user=NAME` to act on another user; only admins may use it
+for someone else. Logged-in requests send `Authorization: Bearer <token>`.
 
 ## Development
 
@@ -254,13 +180,9 @@ the push service reports as gone (404 or 410) are removed automatically.
 make test       # go vet + go test -race
 make build      # static linux binaries in dist/
 make icons      # regenerate PWA icons (tools/genicons)
-RECEIVER_AUTH=none LISTEN=127.0.0.1:8080 DATA_DIR=./data go run ./cmd/notifyhub
+LISTEN=127.0.0.1:7865 DATA_DIR=./data go run ./cmd/notifyhub
 ```
 
-Limitations:
-- Run a single instance only, because state is one JSON file and the rate
-  limiter is in memory.
-- Notification text appears on lock screens, so don't put secrets in messages.
-- Push delivery doesn't depend on mTLS (the server connects out to the push
-  services), but opening the app does. Test the certificate on your iPhone's
-  Home Screen app before relying on it.
+Limitations: run a single instance (state is one JSON file, rate limits are in
+memory). Notification text appears on lock screens, so don't put secrets in
+messages.

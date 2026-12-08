@@ -5,8 +5,8 @@
 #   /opt/notifyhub/archive/notifyhub-<version>   every installed version
 #   /opt/notifyhub/bin/notifyhub                 symlink to the active version
 #   /opt/notifyhub/config/notifyhub.env          settings (created once)
-#   /opt/notifyhub/config/apache-proxy.conf      Apache include with PROXY_SECRET
-#   /opt/notifyhub/config/nginx-proxy.conf       nginx include with PROXY_SECRET
+#   /opt/notifyhub/config/apache-proxy.conf      Apache include (client IP header)
+#   /opt/notifyhub/config/nginx-proxy.conf       nginx include (proxy headers)
 #   /opt/notifyhub/data/                         state and keys
 #   /opt/notifyhub/scripts/                      helper scripts
 #   /etc/systemd/system/notifyhub.service        runs the symlink
@@ -58,15 +58,10 @@ cp "$src" "$dst.tmp" && chmod 0755 "$dst.tmp" && mv -f "$dst.tmp" "$dst"
 log "archived $dst"
 
 # Config (created once)
-secret() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
 if [[ ! -f $CONF ]]; then
   cat >"$CONF" <<EOF
 LISTEN=127.0.0.1:7865
 DATA_DIR=$PREFIX/data
-SENDER_AUTH=key
-RECEIVER_AUTH=cloudflare
-PROXY_SECRET=$(secret)
-CF_EDGE_SECRET=$(secret)
 VAPID_SUBJECT=mailto:admin@example.com
 EOF
   chmod 0600 "$CONF"
@@ -80,26 +75,19 @@ if [[ -n $listen ]]; then
   fi
 fi
 
-# Proxy header includes for the web server (carry PROXY_SECRET)
-proxy_secret="$(sed -n 's/^PROXY_SECRET=//p' "$CONF" | tail -n1)"
-[[ -n $proxy_secret ]] || die "PROXY_SECRET is missing in $CONF"
-cat >"$PREFIX/config/apache-proxy.conf" <<EOF
-RequestHeader set X-NotifyHub-Proxy "$proxy_secret"
+# Proxy header includes for the web server. They make sure the hub sees the
+# real client IP (for its rate limits) and can't be fed a fake one.
+cat >"$PREFIX/config/apache-proxy.conf" <<'EOF'
 RequestHeader unset X-Real-IP
-RequestHeader unset X-Client-Verify
-RequestHeader unset X-Client-Cert-Fingerprint
 EOF
-cat >"$PREFIX/config/nginx-proxy.conf" <<EOF
+cat >"$PREFIX/config/nginx-proxy.conf" <<'EOF'
 proxy_http_version 1.1;
-proxy_set_header Host                      \$host;
-proxy_set_header X-Real-IP                 \$remote_addr;
-proxy_set_header X-Forwarded-For           \$proxy_add_x_forwarded_for;
-proxy_set_header X-NotifyHub-Proxy         "$proxy_secret";
-proxy_set_header X-Client-Verify           \$ssl_client_verify;
-proxy_set_header X-Client-Cert-Fingerprint \$ssl_client_fingerprint;
+proxy_set_header Host            $host;
+proxy_set_header X-Real-IP       $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 proxy_read_timeout 60s;
 EOF
-chmod 0600 "$PREFIX/config/apache-proxy.conf" "$PREFIX/config/nginx-proxy.conf"
+chmod 0644 "$PREFIX/config/apache-proxy.conf" "$PREFIX/config/nginx-proxy.conf"
 
 # Helper scripts
 if [[ -f $SCRIPT_DIR/cloudflare-sync.sh ]]; then

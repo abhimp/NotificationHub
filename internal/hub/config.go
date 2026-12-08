@@ -11,28 +11,21 @@ import (
 
 // Config holds runtime settings. Values come from an optional env-style
 // config file (KEY=VALUE per line) and are overridden by real environment
-// variables.
+// variables. Unknown keys are ignored.
 type Config struct {
-	Listen       string        // address to bind, e.g. 127.0.0.1:8080
-	SenderAuth   string        // "key" (bearer sender key) or "none"
-	ReceiverAuth string        // "mtls", "cloudflare", "token" or "none"
-	ProxySecret  string        // header value nginx sends; required for mtls and cloudflare
-	EdgeSecret   string        // header value Cloudflare sends; required for cloudflare
-	CertValidity time.Duration // lifetime of issued client certificates
+	Listen       string        // address to bind
 	DataDir      string        // where state.json and admin-key.txt live
-	AdminKey     string        // optional admin key supplied from a secret
-	AutoPair     bool          // issue device tokens without approval
-	PairTTL      time.Duration // pairing-code lifetime
-	TokenTTL     time.Duration // registration-token lifetime
-	HistoryMax   int           // inbox size
+	AdminKey     string        // optional admin key (local CLI) supplied from a secret
+	TokenTTL     time.Duration // sender registration-token lifetime
+	HistoryMax   int           // inbox size per user
 	VAPIDSubject string        // contact included in VAPID signatures
 	TrustProxy   bool          // take client IP from X-Real-IP / X-Forwarded-For
-	MaxPending   int           // cap on pending pairing requests
 
-	// Rate limits, per minute. Per-IP limits use the client IP from nginx.
+	// Rate limits, per minute.
 	NotifyPerIP  int // POST /api/notify per IP
-	NotifyGlobal int // notifications delivered per minute across all senders
-	APIPerIP     int // admin API (app) requests per IP
+	NotifyGlobal int // notifications delivered per minute, all senders combined
+	APIPerIP     int // app API requests per IP
+	LoginPerIP   int // login attempts per IP (and per username)
 }
 
 // LoadConfig reads the config file (if path is non-empty) and applies
@@ -67,51 +60,23 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, err
 		}
 	}
-	lookup := func(k string) (string, bool) {
-		if v, ok := os.LookupEnv(k); ok {
-			return v, true
-		}
-		v, ok := vals[k]
-		return v, ok
-	}
 	get := func(k, def string) string {
-		if v, ok := lookup(k); ok {
+		if v, ok := os.LookupEnv(k); ok {
+			return v
+		}
+		if v, ok := vals[k]; ok {
 			return v
 		}
 		return def
 	}
 
 	c := &Config{
-		Listen:       get("LISTEN", "127.0.0.1:8080"),
+		Listen:       get("LISTEN", "127.0.0.1:7865"),
 		DataDir:      get("DATA_DIR", "./data"),
 		AdminKey:     get("ADMIN_KEY", ""),
 		VAPIDSubject: get("VAPID_SUBJECT", "mailto:admin@localhost"),
 	}
 	var err error
-	if _, ok := lookup("AUTH"); ok {
-		return nil, fmt.Errorf("AUTH was replaced by SENDER_AUTH and RECEIVER_AUTH; update the config")
-	}
-	c.SenderAuth = strings.ToLower(get("SENDER_AUTH", "key"))
-	if c.SenderAuth != "key" && c.SenderAuth != "none" {
-		return nil, fmt.Errorf("SENDER_AUTH: must be key or none")
-	}
-	c.ReceiverAuth = strings.ToLower(get("RECEIVER_AUTH", "mtls"))
-	switch c.ReceiverAuth {
-	case "mtls", "cloudflare", "token", "none":
-	default:
-		return nil, fmt.Errorf("RECEIVER_AUTH: must be mtls, cloudflare, token or none")
-	}
-	c.ProxySecret = get("PROXY_SECRET", "")
-	if (c.ReceiverAuth == "mtls" || c.ReceiverAuth == "cloudflare") && len(c.ProxySecret) < 16 {
-		return nil, fmt.Errorf("PROXY_SECRET: RECEIVER_AUTH=%s needs a secret of at least 16 characters, shared with nginx", c.ReceiverAuth)
-	}
-	c.EdgeSecret = get("CF_EDGE_SECRET", "")
-	if c.ReceiverAuth == "cloudflare" && len(c.EdgeSecret) < 16 {
-		return nil, fmt.Errorf("CF_EDGE_SECRET: RECEIVER_AUTH=cloudflare needs a secret of at least 16 characters, set by a Cloudflare transform rule")
-	}
-	if c.AutoPair, err = parseBool(get("AUTO_PAIR", "false")); err != nil {
-		return nil, fmt.Errorf("AUTO_PAIR: %w", err)
-	}
 	if c.TrustProxy, err = parseBool(get("TRUST_PROXY", "true")); err != nil {
 		return nil, fmt.Errorf("TRUST_PROXY: %w", err)
 	}
@@ -121,10 +86,10 @@ func LoadConfig(path string) (*Config, error) {
 		dst *int
 	}{
 		{"HISTORY_MAX", 500, &c.HistoryMax},
-		{"MAX_PENDING_PAIRS", 20, &c.MaxPending},
 		{"NOTIFY_RATE_PER_IP", 60, &c.NotifyPerIP},
 		{"NOTIFY_RATE_GLOBAL", 120, &c.NotifyGlobal},
 		{"API_RATE_PER_IP", 300, &c.APIPerIP},
+		{"LOGIN_RATE_PER_IP", 10, &c.LoginPerIP},
 	}
 	for _, it := range ints {
 		n, err := strconv.Atoi(get(it.key, strconv.Itoa(it.def)))
@@ -133,26 +98,11 @@ func LoadConfig(path string) (*Config, error) {
 		}
 		*it.dst = n
 	}
-	durs := []struct {
-		key string
-		def int
-		dst *time.Duration
-	}{
-		{"CERT_DAYS", 730, &c.CertValidity},
-		{"PAIR_TTL_MINUTES", 10, &c.PairTTL},
-		{"TOKEN_TTL_MINUTES", 15, &c.TokenTTL},
+	n, err := strconv.Atoi(get("TOKEN_TTL_MINUTES", "15"))
+	if err != nil || n <= 0 {
+		return nil, fmt.Errorf("TOKEN_TTL_MINUTES: must be a positive integer")
 	}
-	for _, it := range durs {
-		n, err := strconv.Atoi(get(it.key, strconv.Itoa(it.def)))
-		if err != nil || n <= 0 {
-			return nil, fmt.Errorf("%s: must be a positive integer", it.key)
-		}
-		unit := time.Minute
-		if strings.HasSuffix(it.key, "_DAYS") {
-			unit = 24 * time.Hour
-		}
-		*it.dst = time.Duration(n) * unit
-	}
+	c.TokenTTL = time.Duration(n) * time.Minute
 	return c, nil
 }
 

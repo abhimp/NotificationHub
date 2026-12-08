@@ -101,3 +101,12 @@ pre {
   max-width: calc(100% - 2rem); z-index: 10;
 }
 details summary { cursor: pointer; color: var(--accent); margin: .5rem 0; }
+
+select {
+  font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border);
+  border-radius: 8px; padding: .45rem .6rem;
+}
+.viewing { margin: 0 0 .5rem; }
+.viewing label { flex-direction: row; align-items: center; gap: .5rem; }
+.badge { font-size: .75rem; padding: .1rem .5rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+.badge.admin { border-color: var(--accent); color: var(--accent); }

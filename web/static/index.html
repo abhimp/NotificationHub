@@ -21,43 +21,28 @@
     <span id="status" class="muted"></span>
   </header>
 
-  <main id="pairing" class="view" hidden>
-    <section class="card">
-      <h2>Pair this device</h2>
-      <p id="pair-msg" class="muted">Contacting the hub…</p>
-      <div id="pair-code" class="code" hidden></div>
-      <p id="pair-help" class="muted" hidden>
-        Approve this code from a paired device under <b>Device → Pairing requests</b>,
-        or on the server run <code>notifyhub approve CODE</code>.
-      </p>
-      <details id="pair-admin" hidden>
-        <summary>Approve with the admin key</summary>
-        <form id="pair-admin-form" class="row">
-          <input id="pair-admin-key" type="password" autocomplete="off" placeholder="Admin key" required>
-          <button type="submit">Approve</button>
-        </form>
-        <p class="muted small">The key is used once and isn't stored. This device gets its own token.</p>
-      </details>
-      <button id="pair-retry" hidden>Try again</button>
-    </section>
-  </main>
-
-  <main id="blocked" class="view" hidden>
-    <section class="card stack">
-      <h2>This device isn't allowed</h2>
-      <p id="blocked-msg" class="muted"></p>
-      <p class="muted">Its client certificate isn't recognised: it may have been revoked or replaced.
-        Ask for a new one from a device that works, or on the server run
-        <code>sudo notifyhub cert issue NAME</code>.</p>
-    </section>
+  <main id="login" class="view" hidden>
+    <form id="login-form" class="card stack">
+      <h2>Log in</h2>
+      <label>Username <input id="login-user" autocomplete="username" autocapitalize="none" required></label>
+      <label>Password <input id="login-pass" type="password" autocomplete="current-password" required></label>
+      <button type="submit">Log in</button>
+      <p id="login-error" class="warn" hidden></p>
+    </form>
   </main>
 
   <main id="app" class="view" hidden>
     <nav class="tabs">
       <button data-tab="inbox" class="active">Inbox</button>
       <button data-tab="senders">Senders</button>
-      <button data-tab="device">Device</button>
+      <button data-tab="devices">Devices</button>
+      <button data-tab="account">Account</button>
+      <button data-tab="users" id="tab-users-btn" hidden>Users</button>
     </nav>
+
+    <div id="viewing" class="row viewing" hidden>
+      <label class="row">Viewing <select id="viewing-user"></select></label>
+    </div>
 
     <section id="tab-inbox" class="tab">
       <div class="row between">
@@ -84,9 +69,9 @@
       <ul id="pending-list" class="list"></ul>
     </section>
 
-    <section id="tab-device" class="tab" hidden>
-      <div class="card stack">
-        <h2 id="device-name">This device</h2>
+    <section id="tab-devices" class="tab" hidden>
+      <div class="card stack" id="this-device">
+        <h2>This device</h2>
         <p id="ios-hint" class="warn" hidden>
           On iPhone and iPad, notifications work only from the Home Screen app.
           Tap Share → <b>Add to Home Screen</b>, then open Notify Hub from there.
@@ -97,50 +82,40 @@
           <button id="push-test" class="ghost">Send test</button>
         </div>
       </div>
+      <h2>Logged-in devices</h2>
+      <ul id="session-list" class="list"></ul>
+    </section>
 
-      <p id="noauth-note" class="warn" hidden></p>
-
-      <div id="cert-admin" hidden>
-        <h2>Add a device</h2>
-        <form id="cert-form" class="row">
-          <input id="cert-name" placeholder="Device name, e.g. Work laptop" maxlength="60" required>
-          <button type="submit">Issue certificate</button>
-        </form>
-        <div id="cert-result" class="card stack" hidden></div>
-      </div>
-
-      <div id="cf-admin" hidden>
-        <h2>Add a device</h2>
-        <form id="cf-form" class="card stack">
-          <p class="muted small">
-            Create a client certificate in the Cloudflare dashboard (SSL/TLS → Client Certificates),
-            install it on the new device, then paste the <b>certificate</b> (not the private key) here.
-          </p>
-          <label>Device name <input id="cf-name" maxlength="60" required placeholder="Work laptop"></label>
-          <label>Certificate (PEM)
-            <textarea id="cf-cert" rows="6" required spellcheck="false" autocomplete="off"
-              placeholder="-----BEGIN CERTIFICATE-----&#10;…&#10;-----END CERTIFICATE-----"></textarea>
-          </label>
-          <button type="submit">Add device</button>
-        </form>
-      </div>
-
-      <div id="pairing-admin">
-        <h2>Pairing requests</h2>
-        <form id="approve-form" class="row">
-          <input id="approve-code" placeholder="Code, e.g. K7M2QX" maxlength="7" autocapitalize="characters" required>
-          <button type="submit">Approve</button>
-        </form>
-        <ul id="pair-list" class="list"></ul>
-      </div>
-
-      <h2>Devices</h2>
-      <ul id="device-list" class="list"></ul>
-
+    <section id="tab-account" class="tab" hidden>
+      <form id="password-form" class="card stack">
+        <h2>Change password</h2>
+        <label>Current password <input id="pw-current" type="password" autocomplete="current-password" required></label>
+        <label>New password <input id="pw-new" type="password" autocomplete="new-password" minlength="8" required></label>
+        <label>Repeat new password <input id="pw-repeat" type="password" autocomplete="new-password" minlength="8" required></label>
+        <button type="submit">Change password</button>
+        <p class="muted small">Your other devices will be logged out.</p>
+      </form>
       <div class="row between footer">
         <span id="version" class="muted small"></span>
-        <button id="signout" class="ghost danger">Forget this device</button>
+        <button id="logout" class="ghost danger">Log out</button>
       </div>
+    </section>
+
+    <section id="tab-users" class="tab" hidden>
+      <h2>Add user</h2>
+      <form id="user-form" class="card stack">
+        <label>Username <input id="user-name" required maxlength="32" autocapitalize="none" placeholder="alice"></label>
+        <label>Password <input id="user-pass" type="password" autocomplete="new-password" minlength="8" required></label>
+        <label>Role
+          <select id="user-role">
+            <option value="user" selected>User</option>
+            <option value="admin">Admin</option>
+          </select>
+        </label>
+        <button type="submit">Create user</button>
+      </form>
+      <h2>Users</h2>
+      <ul id="user-list" class="list"></ul>
     </section>
   </main>
 
