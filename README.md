@@ -174,7 +174,11 @@ An install or upgrade does the following:
 
 `make package` builds `dist/notifyhub-<version>-linux-<arch>.tar.gz`. It
 contains the binary, `install.sh`, the nginx, fail2ban and nftables files, and
-this README. Bump `VERSION` for each release.
+this README.
+
+The version comes from git tags. Release with `git tag -a v0.2.0 -m v0.2.0`
+followed by `make package`. A build from commits after the last tag is
+versioned like `0.1.0-3-gabc1234`, and uncommitted changes add `-dirty`.
 
 ## CLI
 
