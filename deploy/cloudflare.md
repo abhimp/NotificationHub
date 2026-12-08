@@ -293,7 +293,7 @@ For each device:
    key:
 
    ```bash
-   sudo notifyhub device add "My iPhone" -cert phone.pem
+   sudo /opt/notifyhub/bin/notifyhub device add "My iPhone" -cert phone.pem
    ```
 
    Or, from a device that already works: **Device → Add a device**, and paste
@@ -325,7 +325,7 @@ curl -X POST https://notify.example.com/api/notify \
 Do both:
 
 - In the hub: in the app, **Device → Revoke**, or
-  `sudo notifyhub device revoke ID`. This takes effect immediately.
+  `sudo /opt/notifyhub/bin/notifyhub device revoke ID`. This takes effect immediately.
 - In Cloudflare: **SSL/TLS → Client Certificates → Revoke**. The WAF rule
   then blocks the device at the edge.
 

@@ -36,4 +36,4 @@ make build ARCHES="$arch"
 [[ -x $bin ]] || die "build did not produce $bin"
 
 echo "==> installing / updating"
-$SUDO "$ROOT/deploy/install.sh" install --listen "$LISTEN_ADDR" "$ROOT/$bin"
+$SUDO "$ROOT/deploy/install.sh" --listen "$LISTEN_ADDR" "$ROOT/$bin"

@@ -64,7 +64,7 @@ On the server:
 
 ```bash
 make build                         # dist/notifyhub-<version>-linux-{amd64,arm64}
-sudo deploy/install.sh install     # installs to /opt/notifyhub and starts the service
+./build-install.sh                 # builds and installs to /opt/notifyhub, starts the service
 ```
 
 1. Edit `/opt/notifyhub/config/notifyhub.env`: set `VAPID_SUBJECT` to your
@@ -90,7 +90,7 @@ sudo deploy/install.sh install     # installs to /opt/notifyhub and starts the s
 4. Issue a certificate for your phone:
 
    ```bash
-   sudo notifyhub cert issue "My iPhone"   # writes My-iPhone.p12 and prints its password
+   sudo /opt/notifyhub/bin/notifyhub cert issue "My iPhone"   # writes My-iPhone.p12 and prints its password
    ```
 
    Send the file to the phone (AirDrop, or email it to yourself), install it,
@@ -101,7 +101,7 @@ sudo deploy/install.sh install     # installs to /opt/notifyhub and starts the s
    Screen. On iPhone, Web Push works only from the Home Screen app (iOS 16.4
    or later). Open it from there and tap **Device → Enable notifications**.
 6. Add a sender, either in the app under **Senders → Add sender** or with
-   `sudo notifyhub sender add CI https://ci.example.com`. The service exchanges
+   `sudo /opt/notifyhub/bin/notifyhub sender add CI https://ci.example.com`. The service exchanges
    the one-time token for its key, then sends:
 
    ```bash
@@ -115,64 +115,53 @@ sudo deploy/install.sh install     # installs to /opt/notifyhub and starts the s
    ```
 
 More devices: **Device → Add a device** in the app issues and downloads a
-`.p12`, or run `sudo notifyhub cert issue NAME` again.
+`.p12`, or run `sudo /opt/notifyhub/bin/notifyhub cert issue NAME` again.
 
 ## Installation layout
 
+The installer writes only under `/opt/notifyhub`, plus the systemd unit.
+
 ```
 /opt/notifyhub/
-├── archive/
-│   ├── notifyhub-0.1.0          every installed version, kept side by side
-│   ├── notifyhub-0.2.0
-│   └── .activations             versions that came up healthy (used by rollback)
-├── bin/notifyhub -> /opt/notifyhub/archive/notifyhub-0.2.0
+├── archive/notifyhub-<version>   every installed version, kept side by side
+├── bin/notifyhub                 symlink to the active version
 ├── config/
-│   ├── notifyhub.env            root:<your group> 0640, created once, never overwritten
-│   └── nginx-proxy.conf         root 0600, proxy headers incl. PROXY_SECRET (regenerated)
-└── data/                        <you>:<your group> 0700
-    ├── state.json
-    ├── admin-key.txt, admin-key.sha256
-    ├── ca/ca.pem, ca/ca-key.pem client CA (nginx's master process reads ca.pem as root)
-    └── backups/                 state.json copied before every upgrade (10 kept)
-/usr/local/bin/notifyhub -> /opt/notifyhub/bin/notifyhub
+│   ├── notifyhub.env             settings (0600, created once)
+│   ├── apache-proxy.conf         Apache include with PROXY_SECRET (regenerated)
+│   └── nginx-proxy.conf          nginx include with PROXY_SECRET (regenerated)
+├── data/                         state.json, admin key, client CA
+└── scripts/cloudflare-sync.sh
+/etc/systemd/system/notifyhub.service
 ```
 
-The systemd unit (`/etc/systemd/system/notifyhub.service`) runs
-`/opt/notifyhub/bin/notifyhub -config /opt/notifyhub/config/notifyhub.env serve`.
-That's the **symlink**, so switching versions is an atomic link swap plus a
-restart. The service runs as the user who ran the installer (the one who
-invoked `sudo`), under systemd
-sandboxing and can write only to `data/`.
+The unit runs `/opt/notifyhub/bin/notifyhub -config /opt/notifyhub/config/notifyhub.env serve`.
+That path is the **symlink**, so an update is a link swap plus a restart.
 
-## Installer
+## Install / update
 
-```
-sudo deploy/install.sh install [BINARY]   # first install or upgrade (same command)
-sudo deploy/install.sh upgrade [BINARY]   # alias of install
-sudo deploy/install.sh rollback [VERSION] # previous healthy version, or the given one
-sudo deploy/install.sh list               # archived versions, * = active
-sudo deploy/install.sh status             # active version, service state, health
-sudo deploy/install.sh uninstall [--purge]
+From the repo on the server:
+
+```bash
+./build-install.sh                 # build this checkout, then install or update (LISTEN 127.0.0.1:7865)
+sudo deploy/install.sh [--listen HOST:PORT] [BINARY]   # install an already-built binary
 ```
 
-Options: `--keep N` keeps N archived versions (default 5, and the active one is
-never pruned); `--force` replaces an archived build with the same version but
-different content; `--no-start` installs without restarting.
+`install.sh` archives the binary, creates the config if it doesn't exist,
+regenerates the proxy includes, switches the symlink, writes the unit, runs
+`systemctl daemon-reload` and `systemctl restart notifyhub`, and checks that
+the hub answers. It doesn't enable the service at boot; run
+`sudo systemctl enable notifyhub` yourself if you want that.
 
-An install or upgrade does the following:
+To switch back to an older version:
 
-1. Reads the version from `BINARY version`.
-2. Creates the directories. No OS user is created: the service runs as the
-   user who ran the installer.
-3. Writes the default config if none exists, otherwise migrates the existing
-   one: an old `AUTH=` line is converted, and a missing `PROXY_SECRET` is added.
-4. Regenerates `nginx-proxy.conf`.
-5. Archives the binary and rewrites the unit.
-6. Backs up `state.json` and swaps the symlink.
-7. Restarts the service and waits until `/api/health` reports the new version.
-8. If the health check fails, puts the previous version back, removes the
-   failed build and exits non-zero.
-9. Prunes old versions.
+```bash
+sudo ln -sfn /opt/notifyhub/archive/notifyhub-<version> /opt/notifyhub/bin/notifyhub
+sudo systemctl restart notifyhub
+```
+
+`deploy/purge.sh` removes everything that installers before v0.1.6 created:
+the service and unit, `/usr/local/bin/notifyhub`, the `notifyhub` user and
+group, the nftables tables and `/opt/notifyhub`.
 
 `make package` builds `dist/notifyhub-<version>-linux-<arch>.tar.gz`. It
 contains the binary, `install.sh`, the nginx, fail2ban and nftables files, and
@@ -186,13 +175,13 @@ versioned like `0.1.0-3-gabc1234`, and uncommitted changes add `-dirty`.
 
 ```
 notifyhub serve | version | healthcheck
-sudo notifyhub cert issue NAME [-out FILE]   # client certificate for a device (.p12 + password; mtls)
-sudo notifyhub device add NAME -cert FILE    # register a device by certificate PEM (cloudflare)
-sudo notifyhub devices                       # list devices and certificate expiry
-sudo notifyhub device revoke ID              # its certificate stops working immediately
-sudo notifyhub sender add NAME URL           # one-time sender registration token
-sudo notifyhub reset-admin                   # rotate the admin key; devices keep working
-sudo notifyhub approve CODE [NAME]           # pairing (RECEIVER_AUTH=token only)
+sudo /opt/notifyhub/bin/notifyhub cert issue NAME [-out FILE]   # client certificate for a device (.p12 + password; mtls)
+sudo /opt/notifyhub/bin/notifyhub device add NAME -cert FILE    # register a device by certificate PEM (cloudflare)
+sudo /opt/notifyhub/bin/notifyhub devices                       # list devices and certificate expiry
+sudo /opt/notifyhub/bin/notifyhub device revoke ID              # its certificate stops working immediately
+sudo /opt/notifyhub/bin/notifyhub sender add NAME URL           # one-time sender registration token
+sudo /opt/notifyhub/bin/notifyhub reset-admin                   # rotate the admin key; devices keep working
+sudo /opt/notifyhub/bin/notifyhub approve CODE [NAME]           # pairing (RECEIVER_AUTH=token only)
 ```
 
 The admin commands talk to the running server with the admin key. The CLI

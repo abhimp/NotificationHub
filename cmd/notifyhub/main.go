@@ -39,7 +39,7 @@ Server:
   version                     print the version
   healthcheck                 exit 0 if the local server answers /api/health
 
-Admin (talk to the running server with the admin key; run as root or the service user):
+Admin (talk to the running server with the admin key; run as root):
   cert issue NAME [-out FILE] issue a client certificate (.p12) for a device (RECEIVER_AUTH=mtls)
   device add NAME -cert FILE  register a device by its certificate PEM (e.g. issued by Cloudflare)
   devices                     list devices
@@ -199,7 +199,7 @@ func resetAdmin(cfg *hub.Config) error {
 	if err != nil {
 		return err
 	}
-	// When run as root, hand the files to the data dir's owner (the service user).
+	// When run as root, keep the files owned like the data dir.
 	if os.Geteuid() == 0 {
 		if st, err := os.Stat(cfg.DataDir); err == nil {
 			if sys, ok := st.Sys().(*syscall.Stat_t); ok {
@@ -219,7 +219,7 @@ func adminCall(cfg *hub.Config, method, path string, in, out any) error {
 	if key == "" {
 		b, err := os.ReadFile(filepath.Join(cfg.DataDir, "admin-key.txt"))
 		if err != nil {
-			return fmt.Errorf("read admin key (run as root or the service user): %w", err)
+			return fmt.Errorf("read admin key (run as root): %w", err)
 		}
 		key = strings.TrimSpace(string(b))
 	}

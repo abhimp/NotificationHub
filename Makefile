@@ -25,7 +25,7 @@ dist/notifyhub-$(VERSION)-linux-%: $(shell find cmd internal web -type f) go.mod
 # Release tarballs, one per architecture, each unpacking to
 # notifyhub-<version>-linux-<arch>/ with the binary, installer and deploy files.
 # Portable tar flags only, so it also works with macOS's bsdtar.
-PKG_FILES := deploy/install.sh deploy/nginx-notifyhub.conf deploy/nginx-notifyhub-cloudflare.conf deploy/apache-notifyhub-cloudflare.conf \
+PKG_FILES := deploy/install.sh deploy/purge.sh deploy/nginx-notifyhub.conf deploy/nginx-notifyhub-cloudflare.conf deploy/apache-notifyhub-cloudflare.conf \
              deploy/cloudflare-sync.sh deploy/cloudflare.md deploy/nftables-notifyhub.nft deploy/fail2ban README.md
 
 package: build
