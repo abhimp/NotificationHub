@@ -12,9 +12,8 @@ and NOTIFY_MCP_KEY, which take precedence), then:
 
     claude mcp add --transport http notifyhub http://127.0.0.1:8765/mcp
 
-Anyone who can reach the listen address can send notifications as this
-sender, so keep it on localhost. Requests whose Host or Origin isn't local
-are refused, so web pages in a browser can't use the proxy.
+No authentication: it listens on 127.0.0.1 by default, and anything that can
+reach the listen address can send notifications as this sender.
 Standard library only; Python 3.8+.
 """
 
@@ -32,16 +31,6 @@ BEARER_KEY = ""
 # Headers passed through in each direction (others are dropped).
 REQUEST_HEADERS = ("content-type", "accept", "mcp-protocol-version", "mcp-session-id", "last-event-id")
 RESPONSE_HEADERS = ("content-type", "mcp-session-id", "retry-after", "www-authenticate")
-LOCAL_NAMES = {"localhost", "127.0.0.1", "::1"}
-
-
-def hostname(value):
-    """Host part of a Host header or Origin URL, lowercased, without port or brackets."""
-    if "://" in value:
-        value = urllib.parse.urlsplit(value).netloc
-    if value.startswith("["):
-        return value[1:value.find("]")].lower()
-    return value.rsplit(":", 1)[0].lower() if value.count(":") == 1 else value.lower()
 
 
 class Proxy(http.server.BaseHTTPRequestHandler):
@@ -49,7 +38,6 @@ class Proxy(http.server.BaseHTTPRequestHandler):
     upstream = None   # urllib.parse.SplitResult of the real /mcp URL
     key = ""
     local_path = "/mcp"
-    check_local = True
 
     def do_POST(self):
         self.forward()
@@ -76,12 +64,6 @@ class Proxy(http.server.BaseHTTPRequestHandler):
 
         if urllib.parse.urlsplit(self.path).path != self.local_path:
             return self.reply(404, "not found; use " + self.local_path)
-        if self.check_local:
-            if hostname(self.headers.get("Host", "")) not in LOCAL_NAMES:
-                return self.reply(403, "Host must be localhost")
-            origin = self.headers.get("Origin")
-            if origin and hostname(origin) not in LOCAL_NAMES:
-                return self.reply(403, "Origin not allowed")
 
         up = self.upstream
         headers = {h: self.headers[h] for h in REQUEST_HEADERS if self.headers.get(h)}
@@ -137,8 +119,6 @@ def main():
     ap.add_argument("--upstream", default=os.environ.get("NOTIFY_MCP") or UPSTREAM,
                     help="real MCP URL (default: $NOTIFY_MCP, else UPSTREAM in this file)")
     ap.add_argument("--path", default="/mcp", help="local path (default /mcp)")
-    ap.add_argument("--allow-remote", action="store_true",
-                    help="skip the Host/Origin localhost check (only if you protect the port yourself)")
     args = ap.parse_args()
 
     key = os.environ.get("NOTIFY_MCP_KEY") or BEARER_KEY
@@ -156,14 +136,11 @@ def main():
         ap.error("--listen must be HOST:PORT")
 
     Proxy.upstream, Proxy.key, Proxy.local_path = up, key, args.path
-    Proxy.check_local = not args.allow_remote
     server_cls = http.server.ThreadingHTTPServer
     if ":" in host:
         import socket
         server_cls = type("V6Server", (http.server.ThreadingHTTPServer,), {"address_family": socket.AF_INET6})
     server = server_cls((host, int(port)), Proxy)
-    if host not in LOCAL_NAMES:
-        print("warning: listening on %s; anyone who can reach it can send notifications" % host, file=sys.stderr)
     print("forwarding http://%s%s -> %s" % (args.listen, args.path, args.upstream), file=sys.stderr)
     try:
         server.serve_forever()
