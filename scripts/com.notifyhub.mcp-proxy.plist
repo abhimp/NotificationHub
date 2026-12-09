@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd agent for the Notify Hub MCP proxy (macOS).
+  1. Replace /Users/YOU/notification_hub with the path to this repo (twice).
+  2. cp com.notifyhub.mcp-proxy.plist ~/Library/LaunchAgents/
+  3. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.notifyhub.mcp-proxy.plist
+  Stop: launchctl bootout gui/$(id -u)/com.notifyhub.mcp-proxy
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.notifyhub.mcp-proxy</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOU/notification_hub/scripts/mcp-proxy-run.sh</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- launchd's default PATH lacks Homebrew; python3 must be found here. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/tmp/notifyhub-mcp-proxy.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/notifyhub-mcp-proxy.log</string>
+</dict>
+</plist>
