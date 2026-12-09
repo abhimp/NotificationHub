@@ -1,100 +1,75 @@
 #!/usr/bin/env python3
-"""Local, unauthenticated MCP endpoint that forwards to Notify Hub's /mcp.
+"""Local proxy to Notify Hub that adds the sender key.
 
-Clients connect to http://127.0.0.1:8765/mcp and send no key. The proxy
-holds the sender key and adds "Authorization: Bearer <key>" to every request
-it forwards to the real server.
+Every request to http://127.0.0.1:8765/<path> is forwarded to UPSTREAM/<path>
+with "Authorization: Bearer BEARER_KEY", so local clients need no key, e.g.
+  MCP:  http://127.0.0.1:8765/mcp
+  REST: curl -X POST http://127.0.0.1:8765/api/notify -d '{"body":"hi"}'
 
-Set UPSTREAM and BEARER_KEY below (or the environment variables NOTIFY_MCP
-and NOTIFY_MCP_KEY, which take precedence), then:
+UPSTREAM and BEARER_KEY can also come from the environment variables
+NOTIFY_MCP and NOTIFY_MCP_KEY, which take precedence (a trailing /mcp on
+NOTIFY_MCP is ignored).
 
-    python3 mcp-local-proxy.py [--listen 127.0.0.1:8765]
-
-    claude mcp add --transport http notifyhub http://127.0.0.1:8765/mcp
-
-No authentication: it listens on 127.0.0.1 by default, and anything that can
-reach the listen address can send notifications as this sender.
-Standard library only; Python 3.8+.
+No authentication: it listens on 127.0.0.1 by default.
+Usage: python3 mcp-local-proxy.py [--listen 127.0.0.1:8765]
 """
 
 import argparse
 import http.client
 import http.server
 import os
-import sys
+import socket
 import urllib.parse
 
-# The real MCP server and the sender key the proxy sends to it.
-UPSTREAM = "https://notify.example.com/mcp"
-BEARER_KEY = ""
+UPSTREAM = "https://notify.example.com"  # your hub, without a path
+BEARER_KEY = ""                           # the sender key
 
-# Headers passed through in each direction (others are dropped).
-REQUEST_HEADERS = ("content-type", "accept", "mcp-protocol-version", "mcp-session-id", "last-event-id")
-RESPONSE_HEADERS = ("content-type", "mcp-session-id", "retry-after", "www-authenticate")
+if os.environ.get("NOTIFY_MCP"):
+    UPSTREAM = os.environ["NOTIFY_MCP"].rstrip("/")
+    if UPSTREAM.endswith("/mcp"):
+        UPSTREAM = UPSTREAM[: -len("/mcp")]
+BEARER_KEY = os.environ.get("NOTIFY_MCP_KEY") or BEARER_KEY
+
+# Not forwarded in either direction (connection-level, or set by the proxy).
+SKIP = {"host", "authorization", "connection", "keep-alive", "proxy-connection",
+        "transfer-encoding", "te", "trailer", "upgrade", "content-length"}
 
 
 class Proxy(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    upstream = None   # urllib.parse.SplitResult of the real /mcp URL
-    key = ""
-    local_path = "/mcp"
-
-    def do_POST(self):
-        self.forward()
-
-    def do_GET(self):
-        self.forward()
-
-    def do_DELETE(self):
-        self.forward()
 
     def reply(self, status, text):
-        body = (text + "\n").encode()
+        msg = (text + "\n").encode()
         self.send_response(status)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(msg)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(msg)
 
     def forward(self):
-        # Read the body first, so a refused request doesn't leave it unread
-        # on a kept-alive connection.
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else None
-
-        if urllib.parse.urlsplit(self.path).path != self.local_path:
-            return self.reply(404, "not found; use " + self.local_path)
-
-        up = self.upstream
-        headers = {h: self.headers[h] for h in REQUEST_HEADERS if self.headers.get(h)}
-        headers["Authorization"] = "Bearer " + self.key
-        target = up.path or "/"
-        if up.query:
-            target += "?" + up.query
+        up = urllib.parse.urlsplit(UPSTREAM)
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in SKIP}
+        headers["Authorization"] = "Bearer " + BEARER_KEY
         conn_cls = http.client.HTTPSConnection if up.scheme == "https" else http.client.HTTPConnection
         conn = conn_cls(up.netloc, timeout=120)
         try:
-            conn.request(self.command, target, body=body, headers=headers)
+            conn.request(self.command, up.path.rstrip("/") + self.path, body=body, headers=headers)
             resp = conn.getresponse()
         except OSError as e:
             conn.close()
             return self.reply(502, "upstream error: %s" % e)
-
         try:
             self.send_response(resp.status)
-            for h in RESPONSE_HEADERS:
-                v = resp.getheader(h)
-                if v:
-                    self.send_header(h, v)
-            size = resp.getheader("Content-Length")
-            if size is not None:
+            for k, v in resp.getheaders():
+                if k.lower() not in SKIP:
+                    self.send_header(k, v)
+            if resp.getheader("Content-Length") is not None:
                 data = resp.read()
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
-            else:
-                # Streamed reply (e.g. text/event-stream): pass chunks on as they
-                # arrive, then close the connection to mark the end.
+            else:  # streamed reply (e.g. SSE): pass chunks on, then close
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.close_connection = True
@@ -109,41 +84,23 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def log_message(self, fmt, *args):
-        sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = forward
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Local unauthenticated MCP proxy for Notify Hub.")
-    ap.add_argument("--listen", default="127.0.0.1:8765", help="HOST:PORT to listen on (default 127.0.0.1:8765)")
-    ap.add_argument("--upstream", default=os.environ.get("NOTIFY_MCP") or UPSTREAM,
-                    help="real MCP URL (default: $NOTIFY_MCP, else UPSTREAM in this file)")
-    ap.add_argument("--path", default="/mcp", help="local path (default /mcp)")
+    ap = argparse.ArgumentParser(description="Local proxy to Notify Hub that adds the sender key.")
+    ap.add_argument("--listen", default="127.0.0.1:8765", help="HOST:PORT (default 127.0.0.1:8765)")
     args = ap.parse_args()
-
-    key = os.environ.get("NOTIFY_MCP_KEY") or BEARER_KEY
-    if not args.upstream or "example.com" in args.upstream:
-        ap.error("set UPSTREAM in this file (or NOTIFY_MCP) to your hub's /mcp URL")
-    if not key:
-        ap.error("set BEARER_KEY in this file (or NOTIFY_MCP_KEY) to the sender key")
-    up = urllib.parse.urlsplit(args.upstream)
-    if up.scheme not in ("http", "https") or not up.netloc:
-        ap.error("upstream must be an http(s) URL")
-
+    if not BEARER_KEY or "example.com" in UPSTREAM:
+        ap.error("set UPSTREAM and BEARER_KEY at the top of this file (or NOTIFY_MCP and NOTIFY_MCP_KEY)")
     host, _, port = args.listen.rpartition(":")
     host = host.strip("[]")
-    if not port.isdigit():
-        ap.error("--listen must be HOST:PORT")
-
-    Proxy.upstream, Proxy.key, Proxy.local_path = up, key, args.path
     server_cls = http.server.ThreadingHTTPServer
     if ":" in host:
-        import socket
-        server_cls = type("V6Server", (http.server.ThreadingHTTPServer,), {"address_family": socket.AF_INET6})
-    server = server_cls((host, int(port)), Proxy)
-    print("forwarding http://%s%s -> %s" % (args.listen, args.path, args.upstream), file=sys.stderr)
+        server_cls = type("V6", (server_cls,), {"address_family": socket.AF_INET6})
+    print("forwarding http://%s/ -> %s/" % (args.listen, UPSTREAM.rstrip("/")), flush=True)
     try:
-        server.serve_forever()
+        server_cls((host, int(port)), Proxy).serve_forever()
     except KeyboardInterrupt:
         pass
 
